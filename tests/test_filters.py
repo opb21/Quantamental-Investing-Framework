@@ -74,6 +74,47 @@ def test_under_offer_ignores_normally_volatile_stock():
     assert not mask["A"].any(), "a ~32% vol stock must never be flagged as pinned"
 
 
+def test_under_offer_catches_pin_with_bid_jump_still_in_window():
+    """
+    The Rotork case. A bid jump inside the volatility window inflates a
+    standard-deviation estimate enough to hide the pin that follows it; the
+    robust estimator must still see it.
+    """
+    idx = _daily_index(n_days=300)
+    rng = np.random.default_rng(3)
+    pre = 100 * (1 + rng.normal(0, 0.02, 270)).cumprod()
+    # +62% bid jump, then 29 days pinned within a fraction of a percent
+    pinned = np.full(30, pre[-1] * 1.62) + rng.normal(0, 0.05, 30)
+    prices = pd.DataFrame({"A": np.concatenate([pre[:270], pinned])}, index=idx)
+
+    returns = prices["A"].pct_change()
+    std_vol = returns.iloc[-42:].std() * np.sqrt(252)
+    assert std_vol > 0.20, "the jump should inflate a standard-deviation estimate"
+
+    mask = under_offer_mask(prices, _month_ends(idx), max_realised_vol=0.07)
+    assert bool(mask["A"].iloc[-1]), "robust estimator should still see the pin"
+
+
+def test_under_offer_range_test_catches_pin_vol_test_misses():
+    """A pin with just enough daily noise to clear the vol threshold."""
+    idx = _daily_index(n_days=120)
+    rng = np.random.default_rng(4)
+    prices = pd.DataFrame({"A": 600 + rng.normal(0, 1.2, len(idx))}, index=idx)
+    targets = _month_ends(idx)
+
+    vol_only = under_offer_mask(prices, targets, max_realised_vol=0.001, max_range_pct=0.0)
+    combined = under_offer_mask(prices, targets, max_realised_vol=0.001, max_range_pct=0.02)
+    assert not bool(vol_only["A"].iloc[-1]), "vol test alone should miss this"
+    assert bool(combined["A"].iloc[-1]), "range test should catch it"
+
+
+def test_under_offer_range_test_can_be_disabled():
+    idx = _daily_index(n_days=120)
+    prices = pd.DataFrame({"A": np.full(len(idx), 500.0)}, index=idx)
+    mask = under_offer_mask(prices, _month_ends(idx), max_realised_vol=0.0, max_range_pct=0.0)
+    assert not mask["A"].any(), "both tests disabled should flag nothing"
+
+
 def test_under_offer_does_not_flag_insufficient_history():
     # All NaN prices give NaN vol, which must not count as pinned
     idx = _daily_index(n_days=100)

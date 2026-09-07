@@ -66,19 +66,35 @@ def under_offer_mask(
     target_index: pd.Index,
     max_realised_vol: float = 0.07,
     window_days: int = 42,
+    max_range_pct: float = 0.012,
+    range_window_days: int = 10,
 ) -> pd.DataFrame:
     """
     True where a ticker's price looks pinned near a takeover offer.
 
     A stock under offer jumps on the bid and then trades in a very tight range
-    around the offer price until the deal completes or breaks. Realised
-    volatility collapses to a level equities do not otherwise reach. The
-    payoff is badly skewed — a point or two of upside to the offer against a
-    fall back to the pre-bid price if the deal fails — while the bid pop makes
-    the stock screen as strong momentum.
+    around the offer price until the deal completes or breaks. The payoff is
+    badly skewed — a point or two of upside to the offer against a fall back to
+    the pre-bid price if the deal fails — while the bid pop makes the stock
+    screen as strong momentum.
 
-    Returns True for tickers to EXCLUDE. Tickers with insufficient return
-    history are False (not excluded), since a pin cannot be established.
+    Two independent tests, OR'd, because neither catches every case:
+
+    **Robust volatility.** Volatility is estimated from the interquartile
+    range of daily returns rather than their standard deviation. A standard
+    deviation is dominated by its largest observation, so the bid jump itself
+    inflates the estimate for as long as it stays in the window — exactly the
+    weeks when detection matters most. Rotork sat in a 0.33% ten-day range
+    while its standard-deviation vol read 164%; on the interquartile estimate
+    it reads 2.9%. IQR/1.349 equals the standard deviation for normally
+    distributed returns, so the threshold keeps its usual meaning.
+
+    **Recent price range.** A short-window high/low range catches pins whose
+    day-to-day noise is not quite low enough to trip the vol test, and needs
+    no history beyond the window itself.
+
+    Returns True for tickers to EXCLUDE. Tickers with insufficient history are
+    False (not excluded), since a pin cannot be established.
 
     Parameters
     ----------
@@ -87,17 +103,33 @@ def under_offer_mask(
     target_index : pd.Index
         Dates to evaluate on (the signal frequency).
     max_realised_vol : float
-        Annualised realised volatility below which a price is treated as
-        pinned.
+        Annualised robust volatility below which a price is treated as pinned.
     window_days : int
         Trailing window for the volatility estimate (~42 = two months).
+    max_range_pct : float
+        High/low range, as a fraction, below which a price is treated as
+        pinned. Set to 0 to disable the range test.
+    range_window_days : int
+        Trailing window for the range test.
     """
     returns = prices_daily.pct_change(fill_method=None)
     min_obs = max(window_days // 2, 2)
-    vol = returns.rolling(window_days, min_periods=min_obs).std() * np.sqrt(252)
-    aligned = _align_to_index(vol, target_index)
+    q75 = returns.rolling(window_days, min_periods=min_obs).quantile(0.75)
+    q25 = returns.rolling(window_days, min_periods=min_obs).quantile(0.25)
+    robust_vol = (q75 - q25) / 1.349 * np.sqrt(252)
+
+    range_min_obs = max(range_window_days // 2, 2)
+    roll = prices_daily.rolling(range_window_days, min_periods=range_min_obs)
+    price_range = roll.max() / roll.min() - 1
+
+    vol_aligned = _align_to_index(robust_vol, target_index)
+    range_aligned = _align_to_index(price_range, target_index)
+
     # NaN (insufficient history) must not count as pinned.
-    return aligned.notna() & (aligned < max_realised_vol)
+    pinned = vol_aligned.notna() & (vol_aligned < max_realised_vol)
+    if max_range_pct > 0:
+        pinned = pinned | (range_aligned.notna() & (range_aligned < max_range_pct))
+    return pinned
 
 
 def eligibility_mask(
@@ -146,6 +178,8 @@ def eligibility_mask(
             scores.index,
             max_realised_vol=float(offer_cfg.get("max_realised_vol", 0.07)),
             window_days=int(offer_cfg.get("window_days", 42)),
+            max_range_pct=float(offer_cfg.get("max_range_pct", 0.012)),
+            range_window_days=int(offer_cfg.get("range_window_days", 10)),
         )
         # Unknown tickers cannot be shown to be pinned, so they are kept.
         eligible &= ~mask.reindex(columns=scores.columns, fill_value=False).fillna(False)

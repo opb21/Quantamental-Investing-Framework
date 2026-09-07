@@ -12,8 +12,11 @@ filters:
     window_months: 12
   under_offer:
     enabled: true
-    max_realised_vol: 0.07    # annualised; a pinned bid price sits far below this
+    max_realised_vol: 0.07    # annualised, estimated from the IQR of returns so a
+                              # bid jump inside the window cannot inflate it
     window_days: 42           # ~2 months
+    max_range_pct: 0.012      # 10-day high/low range; catches pins the vol test misses
+    range_window_days: 10
 end_date: '2026-12-31'
 market: UK
 outputs:
