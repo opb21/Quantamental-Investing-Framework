@@ -48,24 +48,32 @@ def run_walk_forward(wf_cfg_path: str | Path) -> dict:
     selection_metric = wf.get("selection_metric", "sharpe")
     top_n = int(wf.get("top_n", 3))
     grid = wf.get("grid", {})
+    named_variants = wf.get("variants")
     wf_group = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    # Apply base_overrides to base_cfg before price download and variant generation
+    from src.experiments.run_sweep import _apply_overrides, _set_nested
+    for key_path, value in wf.get("base_overrides", {}).items():
+        _set_nested(base_cfg, key_path, value)
 
     # ── Download full history once, then slice ─────────────────────────────
     print("Downloading full price history...")
-    prices_full, prices_daily_full, bench_full = load_prices_for_config(base_cfg)
+    prices_full, prices_daily_full, volume_full, bench_full = load_prices_for_config(base_cfg)
 
     prices_is = prices_full.loc[:is_end]
     prices_daily_is = prices_daily_full.loc[:is_end]
+    volume_is = volume_full.loc[:is_end] if volume_full is not None else None
     bench_is = bench_full.loc[:is_end] if bench_full is not None else None
 
     prices_oos = prices_full.loc[oos_start:]
     prices_daily_oos = prices_daily_full.loc[oos_start:]
+    volume_oos = volume_full.loc[oos_start:] if volume_full is not None else None
     bench_oos = bench_full.loc[oos_start:] if bench_full is not None else None
 
     # ── IS sweep ───────────────────────────────────────────────────────────
     is_base = copy.deepcopy(base_cfg)
     is_base["end_date"] = is_end
-    variants = _generate_variants(is_base, grid)
+    variants = _generate_variants(is_base, grid, named_variants)
 
     print(f"Running {len(variants)} IS variants...")
     is_results = []
@@ -77,6 +85,7 @@ def run_walk_forward(wf_cfg_path: str | Path) -> dict:
                 prices=prices_is,
                 prices_daily=prices_daily_is,
                 benchmark_returns=bench_is,
+                volume=volume_is,
                 wf_group=wf_group,
                 wf_period="is",
             )
@@ -119,6 +128,7 @@ def run_walk_forward(wf_cfg_path: str | Path) -> dict:
                 prices=prices_oos,
                 prices_daily=prices_daily_oos,
                 benchmark_returns=bench_oos,
+                volume=volume_oos,
                 wf_group=wf_group,
                 wf_period="oos",
             )

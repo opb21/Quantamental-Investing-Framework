@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 
-from src.portfolio.construction import select_top_n, equal_weight, inverse_vol_weight, momentum_inv_vol_weight, rebalance_weights, staggered_rebalance_weights
+from src.portfolio.construction import select_top_n, equal_weight, inverse_vol_weight, momentum_inv_vol_weight, rebalance_weights, staggered_rebalance_weights, apply_sector_cap
 
 
 def _scores(n_dates: int = 12, tickers=("A", "B", "C", "D")) -> pd.DataFrame:
@@ -164,6 +164,65 @@ def test_staggered_weights_sum_to_one():
     # Drop early rows that may be NaN due to ffill not having a prior rebalance
     valid = blended[blended.sum(axis=1) > 0]
     assert np.allclose(valid.sum(axis=1), 1.0, atol=1e-6)
+
+
+# ── apply_sector_cap tests ─────────────────────────────────────────────────
+
+def _capped_weights(tickers, sector_map, cap, n_dates=6):
+    idx = pd.date_range("2020-01-31", periods=n_dates, freq="ME")
+    n = len(tickers)
+    w = pd.DataFrame(1.0 / n, index=idx, columns=tickers)
+    return apply_sector_cap(w, sector_map, cap)
+
+
+def test_sector_cap_reduces_overweight_sector():
+    # 5 equal-weight tickers: 3 Energy (60%), 1 Tech (20%), 1 Financials (20%), cap=0.40
+    # Feasible: Energy gets capped; Tech and Financials both absorb freed weight and stay < cap
+    sector_map = {"A": "Energy", "B": "Energy", "C": "Energy", "D": "Tech", "E": "Financials"}
+    result = _capped_weights(list(sector_map), sector_map, cap=0.40)
+    for _, row in result.iterrows():
+        assert row[["A", "B", "C"]].sum() <= 0.40 + 1e-6
+
+
+def test_sector_cap_preserves_weights_when_under_cap():
+    # Each sector at 25%, cap = 0.50 → no change
+    sector_map = {"A": "Energy", "B": "Energy", "C": "Tech", "D": "Tech"}
+    original = pd.DataFrame(0.25, index=pd.date_range("2020-01-31", periods=3, freq="ME"), columns=["A", "B", "C", "D"])
+    result = apply_sector_cap(original, sector_map, cap=0.50)
+    assert np.allclose(result.values, original.values)
+
+
+def test_sector_cap_renormalises_to_one():
+    # 5 tickers, 3 sectors — always sums to 1 after capping
+    sector_map = {"A": "Energy", "B": "Energy", "C": "Energy", "D": "Tech", "E": "Financials"}
+    result = _capped_weights(list(sector_map), sector_map, cap=0.40)
+    assert np.allclose(result.sum(axis=1), 1.0, atol=1e-6)
+
+
+def test_sector_cap_cascading():
+    # 8 equal-weight tickers: 4 Energy (50%), 3 Tech (37.5%), 1 Financials (12.5%), cap=0.40
+    # Step 1: Energy (50%) capped → Tech pushed to ~45%; step 2: Tech capped → Financials absorbs
+    tickers = ["E1", "E2", "E3", "E4", "T1", "T2", "T3", "F1"]
+    sector_map = {t: "Energy" if t.startswith("E") else ("Tech" if t.startswith("T") else "Financials")
+                  for t in tickers}
+    result = _capped_weights(tickers, sector_map, cap=0.40)
+    assert np.allclose(result.sum(axis=1), 1.0, atol=1e-6)
+    for _, row in result.iterrows():
+        assert row[["E1", "E2", "E3", "E4"]].sum() <= 0.40 + 1e-6
+        assert row[["T1", "T2", "T3"]].sum() <= 0.40 + 1e-6
+
+
+def test_sector_cap_unknown_sector_grouped():
+    # "C" absent from sector_map → groups as "Unknown"; 3 effective sectors, feasible constraint
+    # A,B: Energy (50%), C: Unknown (25%), D: Tech (25%), cap=0.40
+    sector_map = {"A": "Energy", "B": "Energy", "D": "Tech"}
+    tickers = ["A", "B", "C", "D"]
+    idx = pd.date_range("2020-01-31", periods=3, freq="ME")
+    w = pd.DataFrame(0.25, index=idx, columns=tickers)
+    result = apply_sector_cap(w, sector_map, cap=0.40)
+    assert np.allclose(result.sum(axis=1), 1.0, atol=1e-6)
+    for _, row in result.iterrows():
+        assert row[["A", "B"]].sum() <= 0.40 + 1e-6
 
 
 def test_staggered_tranches_rebalance_on_distinct_months():

@@ -237,14 +237,33 @@ def contrib_to_vol_industry_chart(
     return _stacked_area_fig(grouped, "Vol Contribution")
 
 
+def _line_fig(df: pd.DataFrame, yaxis_title: str) -> go.Figure:
+    """Generic multi-line chart. df columns = groups/tickers, index = dates."""
+    fig = go.Figure()
+    for i, col in enumerate(df.columns):
+        fig.add_trace(go.Scatter(
+            x=df.index, y=df[col],
+            name=col,
+            mode="lines",
+            line=dict(color=PALETTE[i % len(PALETTE)], width=1.5),
+            hovertemplate=f"{col}: %{{y:.1%}}<extra></extra>",
+        ))
+    fig.update_layout(
+        **_BASE_LAYOUT,
+        yaxis_title=yaxis_title,
+        yaxis_tickformat=".0%",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                    xanchor="right", x=1, font=dict(size=9)),
+    )
+    return fig
+
+
 def weights_area_chart(weights: pd.DataFrame, active_tickers: list[str], top_n: int = 20) -> go.Figure:
-    """Stacked area of portfolio weights over time. Top N by total weight + Other."""
+    """Line chart of portfolio weights over time. Top N by total weight shown individually."""
     w = weights[active_tickers].fillna(0)
-    # Sort by total weight across history so the most consistently held names
-    # get individual lines rather than the most recently held.
     by_total = w.sum().sort_values(ascending=False).index.tolist()
     plot_df = _top_n_plus_other(w[by_total], top_n)
-    return _stacked_area_fig(plot_df, "Weight")
+    return _line_fig(plot_df, "Weight")
 
 
 def weights_industry_chart(
@@ -252,9 +271,9 @@ def weights_industry_chart(
     active_tickers: list[str],
     ticker_to_industry: dict[str, str],
 ) -> go.Figure:
-    """Stacked area of portfolio weights aggregated by industry."""
+    """Line chart of portfolio weights aggregated by industry."""
     grouped = _aggregate_by_group(weights[active_tickers].fillna(0), ticker_to_industry)
-    return _stacked_area_fig(grouped, "Weight")
+    return _line_fig(grouped, "Weight")
 
 
 def attribution_bar_chart(attribution: pd.Series) -> go.Figure:
@@ -1082,5 +1101,120 @@ def monthly_returns_heatmap(port_returns: pd.Series) -> go.Figure:
         **{**_BASE_LAYOUT, "height": max(200, len(pivot) * 32 + 60)},
         xaxis=dict(side="top"),
         yaxis=dict(autorange="reversed"),
+    )
+    return fig
+
+
+def distribution_with_marker_chart(
+    distribution: pd.Series,
+    marker_value: float,
+    marker_label: str,
+    x_title: str,
+    is_pct: bool = True,
+) -> go.Figure:
+    """
+    Histogram of `distribution` with a vertical dashed line at `marker_value`.
+
+    Used for the "backtest reality check": the distribution is the empirical
+    set of rolling-window statistics from a backtest, and the marker is the
+    live realised value. The percentile of `marker_value` is annotated.
+    """
+    d = distribution.dropna()
+    if d.empty:
+        return _no_data_fig("No distribution available.")
+
+    tick_fmt = ".1%" if is_pct else ".2f"
+    fig = go.Figure()
+    fig.add_trace(go.Histogram(
+        x=d.values,
+        nbinsx=min(40, max(10, int(len(d) ** 0.5) * 2)),
+        marker_color=PALETTE[0],
+        opacity=0.75,
+        name="Backtest",
+        hovertemplate="range: %{x}<br>count: %{y}<extra></extra>",
+    ))
+
+    if not pd.isna(marker_value):
+        pct = float((d <= marker_value).mean())
+        fig.add_vline(
+            x=marker_value,
+            line_color=PALETTE[3],
+            line_width=2,
+            line_dash="dash",
+        )
+        marker_txt = f"{marker_value:.1%}" if is_pct else f"{marker_value:.2f}"
+        fig.add_annotation(
+            x=marker_value,
+            y=1,
+            yref="paper",
+            text=f"{marker_label}: {marker_txt}<br>percentile: {pct:.0%}",
+            showarrow=False,
+            xanchor="left" if pct < 0.5 else "right",
+            xshift=6 if pct < 0.5 else -6,
+            yshift=-4,
+            bgcolor="rgba(255,255,255,0.85)",
+            font=dict(size=10, color=PALETTE[3]),
+        )
+
+    fig.update_layout(
+        **{**_BASE_LAYOUT, "height": 260},
+        xaxis_title=x_title,
+        xaxis_tickformat=tick_fmt,
+        yaxis_title="Frequency",
+        showlegend=False,
+        bargap=0.02,
+    )
+    return fig
+
+
+def is_oos_histogram_chart(
+    is_values: pd.Series,
+    oos_values: pd.Series,
+    metric: str,
+    is_pct: bool = False,
+) -> go.Figure:
+    """
+    Overlaid histograms of an IS metric and its OOS counterpart across configs.
+
+    Reveals systematic distributional shift from in-sample to out-of-sample —
+    complements the per-config scatter by showing the shape of degradation.
+    """
+    iv = is_values.dropna()
+    ov = oos_values.dropna()
+    if iv.empty and ov.empty:
+        return _no_data_fig("No IS/OOS values available.")
+
+    tick_fmt = ".1%" if is_pct else ".2f"
+    nb = min(30, max(6, int(max(len(iv), len(ov)) ** 0.5) * 2))
+    fig = go.Figure()
+    if not iv.empty:
+        fig.add_trace(go.Histogram(
+            x=iv.values,
+            nbinsx=nb,
+            marker_color=PALETTE[0],
+            opacity=0.55,
+            name=f"IS ({len(iv)} configs)",
+        ))
+    if not ov.empty:
+        fig.add_trace(go.Histogram(
+            x=ov.values,
+            nbinsx=nb,
+            marker_color=PALETTE[1],
+            opacity=0.55,
+            name=f"OOS ({len(ov)} configs)",
+        ))
+
+    for series, color in ((iv, PALETTE[0]), (ov, PALETTE[1])):
+        if not series.empty:
+            fig.add_vline(x=float(series.median()), line_color=color, line_width=1.5, line_dash="dot")
+
+    fig.update_layout(
+        **{**_BASE_LAYOUT, "height": 300},
+        barmode="overlay",
+        xaxis_title=metric,
+        xaxis_tickformat=tick_fmt,
+        yaxis_title="Configs",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        bargap=0.02,
     )
     return fig

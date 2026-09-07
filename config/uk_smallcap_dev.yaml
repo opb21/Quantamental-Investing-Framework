@@ -5,7 +5,7 @@ start_date: "2020-01-01"   # shorter window keeps runs fast during development
 end_date: "2026-02-01"
 
 universe:
-  file: "data/universe_uk_smallcap.csv"
+  file: "data/universe_uk_smallcap_2026-03.csv"
   ticker_column: "ticker"
   ticker_suffix: ".L"
 

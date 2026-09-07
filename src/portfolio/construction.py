@@ -126,6 +126,60 @@ def momentum_inv_vol_weight(
     return result
 
 
+def apply_sector_cap(
+    weights: pd.DataFrame,
+    sector_map: dict[str, str],
+    cap: float,
+) -> pd.DataFrame:
+    """Cap any single sector's total weight to `cap` and renormalise.
+
+    Tickers absent from sector_map are grouped as "Unknown" and are also
+    subject to the cap. Uses a "freeze and redistribute" approach: once a
+    sector is capped its tickers are frozen and freed weight flows only to
+    uncapped tickers. This converges in O(number of sectors) iterations and
+    correctly handles cascading caps (capping one sector pushes another over).
+    """
+    tickers = weights.columns.tolist()
+    sectors: dict[str, list[str]] = {}
+    for t in tickers:
+        s = sector_map.get(t, "Unknown")
+        sectors.setdefault(s, []).append(t)
+
+    result = weights.copy()
+    for date in result.index:
+        row = result.loc[date].copy()
+        if row.sum() == 0:
+            continue
+        row = row / row.sum()
+
+        frozen: set[str] = set()
+        for _ in range(len(sectors) + 1):
+            over_cap = {
+                s: s_tickers for s, s_tickers in sectors.items()
+                if row[s_tickers].sum() > cap + 1e-8
+            }
+            if not over_cap:
+                break
+
+            freed = 0.0
+            for s_tickers in over_cap.values():
+                sector_wt = row[s_tickers].sum()
+                freed += sector_wt - cap
+                row[s_tickers] *= cap / sector_wt
+                frozen.update(s_tickers)
+
+            free_tickers = [t for t in row.index if t not in frozen]
+            free_wt = float(row[free_tickers].sum()) if free_tickers else 0.0
+            if free_wt > 1e-10:
+                row[free_tickers] *= (free_wt + freed) / free_wt
+
+        total = row.sum()
+        if total > 0:
+            row /= total
+        result.loc[date] = row
+    return result
+
+
 def rebalance_weights(weights: pd.DataFrame, rebalance: str = "Q") -> pd.DataFrame:
     """Hold weights constant between rebalance dates (quarterly by default)."""
     freq = _FREQ_MAP.get(rebalance, rebalance)

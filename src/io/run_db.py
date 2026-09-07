@@ -16,6 +16,10 @@ CREATE TABLE IF NOT EXISTS runs (
     signal_name     TEXT,
     lookback_months INTEGER,
     skip_recent_months INTEGER,
+    vol_adjust      INTEGER,
+    vol_method      TEXT,
+    vol_window      INTEGER,
+    ewma_lambda     REAL,
     n_positions     INTEGER,
     rebalance       TEXT,
     commission_bps  REAL,
@@ -46,12 +50,27 @@ CREATE TABLE IF NOT EXISTS runs (
     avg_turnover        REAL,
     annual_cost_drag    REAL,
     wf_group        TEXT,
-    wf_period       TEXT
+    wf_period       TEXT,
+    overlay_type    TEXT,
+    stop_loss_threshold_pct REAL,
+    stop_loss_exit_pct      REAL,
+    ma_short_window         INTEGER,
+    ma_long_window          INTEGER,
+    ma_exit_pct             REAL,
+    ma_use_index            INTEGER
 )
 """
 
 
-_NEW_COLUMNS = ["avg_vol REAL", "vol_of_vol REAL", "weighting TEXT", "blend_lookbacks TEXT", "n_tranches INTEGER", "mean_ic REAL", "icir REAL", "ic_tstat REAL", "avg_turnover REAL", "annual_cost_drag REAL", "wf_group TEXT", "wf_period TEXT"]
+_NEW_COLUMNS = [
+    "avg_vol REAL", "vol_of_vol REAL", "weighting TEXT", "blend_lookbacks TEXT",
+    "n_tranches INTEGER", "mean_ic REAL", "icir REAL", "ic_tstat REAL",
+    "avg_turnover REAL", "annual_cost_drag REAL", "wf_group TEXT", "wf_period TEXT",
+    "vol_adjust INTEGER", "vol_method TEXT", "vol_window INTEGER", "ewma_lambda REAL",
+    "overlay_type TEXT", "stop_loss_threshold_pct REAL", "stop_loss_exit_pct REAL",
+    "ma_short_window INTEGER", "ma_long_window INTEGER", "ma_exit_pct REAL",
+    "ma_use_index INTEGER",
+]
 
 
 def init_db(db_path: str | Path) -> None:
@@ -97,6 +116,10 @@ def log_run(
         "signal_name":        sig.get("name"),
         "lookback_months":    sig.get("lookback_months"),
         "skip_recent_months": sig.get("skip_recent_months"),
+        "vol_adjust":         int(bool(sig.get("vol_adjust", False))),
+        "vol_method":         sig.get("vol_method"),
+        "vol_window":         sig.get("vol_window"),
+        "ewma_lambda":        sig.get("ewma_lambda"),
         "n_positions":        port.get("n_positions"),
         "rebalance":          port.get("rebalance"),
         "commission_bps":     costs.get("commission_bps"),
@@ -124,10 +147,17 @@ def log_run(
         "mean_ic":            metrics.get("MeanIC"),
         "icir":               metrics.get("ICIR"),
         "ic_tstat":           metrics.get("ICTStat"),
-        "avg_turnover":       metrics.get("AvgTurnover"),
-        "annual_cost_drag":   metrics.get("AnnualCostDrag"),
-        "wf_group":           wf_group,
-        "wf_period":          wf_period,
+        "avg_turnover":              metrics.get("AvgTurnover"),
+        "annual_cost_drag":          metrics.get("AnnualCostDrag"),
+        "wf_group":                  wf_group,
+        "wf_period":                 wf_period,
+        "overlay_type":              metrics.get("OverlayType"),
+        "stop_loss_threshold_pct":   metrics.get("StopLossThresholdPct"),
+        "stop_loss_exit_pct":        metrics.get("StopLossExitPct"),
+        "ma_short_window":           metrics.get("MAShortWindow"),
+        "ma_long_window":            metrics.get("MALongWindow"),
+        "ma_exit_pct":               metrics.get("MAExitPct"),
+        "ma_use_index":              metrics.get("MAUseIndex"),
     }
 
     columns = ", ".join(row.keys())

@@ -1,9 +1,11 @@
 import pandas as pd
 
 from src.signals.momentum import momentum, blend_momentum
+from src.data.filters import eligibility_mask
 from src.portfolio.construction import (
     select_top_n, equal_weight, inverse_vol_weight,
     momentum_inv_vol_weight, rebalance_weights, staggered_rebalance_weights,
+    apply_sector_cap,
 )
 
 
@@ -11,16 +13,24 @@ def run_momentum_strategy(
     prices: pd.DataFrame,
     cfg: dict,
     prices_daily: pd.DataFrame | None = None,
+    sector_map: dict[str, str] | None = None,
+    volume: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Build momentum signal and portfolio weights from prices and config.
+
+    Parameters
+    ----------
+    volume : pd.DataFrame, optional
+        Daily traded volume, required by the liquidity filter when the
+        `filters` config block enables it.
 
     Returns
     -------
     weights : pd.DataFrame
         Rebalanced portfolio weights (tickers x dates).
     scores : pd.DataFrame
-        Raw momentum scores used for selection.
+        Momentum scores used for selection, after eligibility filtering.
     """
     sig_cfg = cfg["signal"]
     port_cfg = cfg["portfolio"]
@@ -55,6 +65,19 @@ def run_momentum_strategy(
             prices_daily=prices_daily,
         )
 
+    # --- Eligibility filters ---
+    # Masking scores (rather than the selection) means an ineligible ticker is
+    # never entered, and also drops out of the leaders export and IC analytics,
+    # which should reflect the signal actually acted on. Holdings are not
+    # force-sold — a name filtered mid-period is simply not re-selected at the
+    # next rebalance.
+    filters_cfg = cfg.get("filters", {})
+    if filters_cfg:
+        eligible = eligibility_mask(
+            scores, filters_cfg, prices_daily=prices_daily, volume=volume
+        )
+        scores = scores.where(eligible)
+
     # --- Selection & weighting ---
     selection = select_top_n(scores, n=int(port_cfg.get("n_positions", 12)))
 
@@ -77,6 +100,11 @@ def run_momentum_strategy(
         w_raw = momentum_inv_vol_weight(selection, scores, vol_returns, window=vol_window)
     else:
         w_raw = equal_weight(selection)
+
+    # --- Sector cap ---
+    sector_cap = port_cfg.get("sector_cap")
+    if sector_cap is not None and sector_map:
+        w_raw = apply_sector_cap(w_raw, sector_map, float(sector_cap))
 
     # --- Rebalancing ---
     n_tranches = int(port_cfg.get("n_tranches", 1))

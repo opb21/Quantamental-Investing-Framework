@@ -1,7 +1,7 @@
 import pandas as pd
 import numpy as np
 
-from src.data.pricing import resample_prices, clip_extreme_returns
+from src.data.pricing import resample_prices, clip_extreme_returns, missing_tickers
 
 
 def _daily_prices(n_days: int = 60, tickers=("A", "B")) -> pd.DataFrame:
@@ -36,6 +36,45 @@ def test_resample_quarterly():
     prices = _daily_prices(n_days=365)
     quarterly = resample_prices(prices, frequency="Q")
     assert len(quarterly) <= 4
+
+
+def test_resample_drops_incomplete_trailing_period():
+    # Data stops on 3 March: the in-progress month must not surface as a month-end
+    idx = pd.date_range("2020-01-01", "2020-03-03", freq="D")
+    prices = pd.DataFrame({"A": range(len(idx))}, index=idx)
+    monthly = resample_prices(prices, frequency="M")
+    assert monthly.index[-1] == pd.Timestamp("2020-02-29")
+
+
+def test_resample_keeps_period_ending_on_weekend():
+    # 31 May 2020 was a Sunday; the last trading day was Friday the 29th
+    idx = pd.bdate_range("2020-04-01", "2020-05-29")
+    prices = pd.DataFrame({"A": range(len(idx))}, index=idx)
+    monthly = resample_prices(prices, frequency="M")
+    assert monthly.index[-1] == pd.Timestamp("2020-05-31")
+
+
+def test_missing_tickers_flags_absent_column():
+    prices = _daily_prices(tickers=("A", "B"))
+    assert missing_tickers(prices, ["A", "B", "C"]) == ["C"]
+
+
+def test_missing_tickers_flags_all_nan_column():
+    prices = _daily_prices(tickers=("A", "B"))
+    prices["B"] = np.nan
+    assert missing_tickers(prices, ["A", "B"]) == ["B"]
+
+
+def test_missing_tickers_empty_when_all_present():
+    prices = _daily_prices(tickers=("A", "B"))
+    assert missing_tickers(prices, ["A", "B"]) == []
+
+
+def test_missing_tickers_partial_data_counts_as_present():
+    # A ticker with a few observations has not "failed to download"
+    prices = _daily_prices(tickers=("A", "B"))
+    prices.iloc[5:, prices.columns.get_loc("B")] = np.nan
+    assert missing_tickers(prices, ["A", "B"]) == []
 
 
 def test_clip_extreme_returns_removes_spike():

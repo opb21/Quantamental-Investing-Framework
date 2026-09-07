@@ -4,6 +4,7 @@ Quantamental Research Dashboard.
 Run from the project root:
     streamlit run src/dashboard/app.py
 """
+import os
 import sys
 from pathlib import Path
 
@@ -13,7 +14,13 @@ import yaml
 import pandas as pd
 import streamlit as st
 
-from src.io.trading212 import fetch_current_prices, parse_t212_csv
+from src.io.trading212 import (
+    fetch_current_prices,
+    fetch_prices_since,
+    parse_t212_csv,
+    parse_t212_transactions,
+    compute_portfolio_nav,
+)
 from src.dashboard.loader import (
     fetch_ticker_info,
     get_active_tickers,
@@ -31,9 +38,11 @@ from src.dashboard.charts import (
     contribution_vs_return_chart,
     cumulative_attribution_chart,
     cost_drag_chart,
+    distribution_with_marker_chart,
     drawdown_chart,
     ic_decay_chart,
     ic_timeseries_chart,
+    is_oos_histogram_chart,
     equity_curve,
     monthly_returns_heatmap,
     multi_equity_curves,
@@ -132,6 +141,15 @@ def _run_walk_forward(wf_config_path: str) -> tuple[int, int]:
     return len(result["is_results"]), len(result["oos_results"])
 
 
+def _run_overlay_eval(run_dirs: list[str], overlay_configs: list[dict]) -> pd.DataFrame:
+    from src.experiments.overlay_eval import evaluate_overlays
+    messages = []
+    def _log(msg):
+        messages.append(msg)
+        st.session_state["overlay_eval_log"] = messages[:]
+    return evaluate_overlays(run_dirs, overlay_configs=overlay_configs, progress_callback=_log)
+
+
 def _resolve_path(p: str) -> str:
     path = Path(p)
     return str(_PROJECT_ROOT / path) if not path.is_absolute() else p
@@ -166,7 +184,7 @@ def _render_sidebar() -> tuple[str, str]:
             prev_labels = [l for l, d in dir_map.items() if d == prev]
             default_idx = label_options.index(prev_labels[0]) if prev_labels else 0
             selected_label = st.sidebar.selectbox(
-                "Deep dive run", label_options, index=default_idx, key="drill_select"
+                "Deep dive run", label_options, index=default_idx
             )
             run_dir = dir_map[selected_label]
             st.session_state["drill_run_dir"] = run_dir
@@ -187,7 +205,7 @@ def _render_sidebar() -> tuple[str, str]:
         st.divider()
         st.subheader("Sweep")
         sweep_configs = _list_configs("experiments")
-        default_sweep = next((c for c in sweep_configs if "momentum_sweep.yaml" in c), sweep_configs[0] if sweep_configs else "")
+        default_sweep = sweep_configs[0] if sweep_configs else ""
         sweep_config_path = st.selectbox("Sweep config", sweep_configs, index=sweep_configs.index(default_sweep) if default_sweep in sweep_configs else 0)
         if st.button("Run Sweep", use_container_width=True):
             with st.spinner("Running sweep (may take several minutes)..."):
@@ -322,6 +340,62 @@ def _render_risk(data: dict) -> None:
         st.info("Contribution to volatility not available for this run.")
 
 
+@st.cache_data(ttl=3600)
+def _fetch_price_stats(tickers: tuple[str, ...], risk_window: int) -> pd.DataFrame:
+    """
+    Fetch recent daily prices for a set of tickers and compute stats consistent
+    with how holdings_stats is built in main.py:
+
+        return_{risk_window}m : end/start monthly price ratio over risk_window months
+        return_1m             : last month's price return (end/start monthly)
+        volatility            : daily returns std × √252, last risk_window × 21 trading days
+
+    Results are cached for one hour so slider interactions don't re-fetch.
+    Returns a DataFrame indexed by ticker with those three columns.
+    """
+    import datetime
+    from src.data.pricing import load_prices_yfinance, resample_prices
+
+    # Need (risk_window + 1) complete monthly prices for the period return, plus
+    # risk_window*21 trading days for vol. Use calendar days with a buffer to
+    # ensure enough complete months survive resampling.
+    days_needed = (risk_window + 3) * 31
+    end = datetime.date.today().strftime("%Y-%m-%d")
+    start = (datetime.date.today() - datetime.timedelta(days=days_needed)).strftime("%Y-%m-%d")
+
+    try:
+        daily = load_prices_yfinance(list(tickers), start=start, end=end)
+        monthly = resample_prices(daily, frequency="M")
+    except Exception:
+        return pd.DataFrame(
+            index=pd.Index(list(tickers), name="ticker"),
+            columns=[f"return_{risk_window}m", "return_1m", "volatility"],
+        )
+
+    rows = []
+    for t in tickers:
+        ret_nm = ret_1m = vol = None
+
+        # Returns: from monthly prices (start/end ratio), matching main.py
+        if t in monthly.columns:
+            m_prices = monthly[t].dropna()
+            if len(m_prices) >= 2:
+                ret_1m = float(m_prices.iloc[-1] / m_prices.iloc[-2] - 1)
+            if len(m_prices) >= risk_window + 1:
+                ret_nm = float(m_prices.iloc[-1] / m_prices.iloc[-(risk_window + 1)] - 1)
+
+        # Volatility: from daily returns, annualised with √252, matching main.py
+        if t in daily.columns:
+            d_rets = daily[t].pct_change().dropna()
+            window_d = d_rets.iloc[-(risk_window * 21):]
+            if len(window_d) > 1:
+                vol = float(window_d.std() * (252 ** 0.5))
+
+        rows.append({"ticker": t, f"return_{risk_window}m": ret_nm, "return_1m": ret_1m, "volatility": vol})
+
+    return pd.DataFrame(rows).set_index("ticker")
+
+
 def _render_holdings_table(data: dict, ticker_info: pd.DataFrame) -> None:
     holdings = data.get("holdings_stats")
 
@@ -331,55 +405,154 @@ def _render_holdings_table(data: dict, ticker_info: pd.DataFrame) -> None:
         st.dataframe(leaders.style.format(fmt), hide_index=True, use_container_width=True)
         return
 
-    display = holdings.copy()
-
-    # Add signal score from last valid row of scores DataFrame
     scores_df = data.get("scores")
+
+    # Determine currently held tickers and infer risk window
+    held_tickers = set(holdings.index.tolist())
+    n_held = len(held_tickers)
+    return_nm_col = next((c for c in holdings.columns if c.startswith("return_") and c != "return_1m"), None)
+    risk_window = int(return_nm_col.replace("return_", "").replace("m", "")) if return_nm_col else 12
+
+    # Last signal scores across the full universe (current)
+    last_scores = pd.Series(dtype=float)
+    signal_date = None
     if scores_df is not None and not scores_df.empty:
         valid_rows = scores_df.dropna(how="all")
         if not valid_rows.empty:
-            last_scores = valid_rows.iloc[-1]
-            display["score"] = last_scores.reindex(display.index)
+            signal_date = valid_rows.index[-1]
+            last_scores = valid_rows.iloc[-1].dropna().sort_values(ascending=False)
 
-    # Sort by signal score descending (NaN to bottom)
-    if "score" in display.columns:
-        display = display.sort_values("score", ascending=False, na_position="last")
+    # Signal scores at the last rebalance date
+    # Find the last date the weights actually changed — that's the last rebalance
+    rebalance_scores = pd.Series(dtype=float)
+    last_rebalance = None
+    weights_df = data.get("weights")
+    if weights_df is not None and scores_df is not None and not scores_df.empty:
+        w = weights_df.fillna(0)
+        weight_changes = w.diff().abs().sum(axis=1)
+        rebalance_dates = weight_changes[weight_changes > 1e-6].index
+        if len(rebalance_dates) > 0:
+            last_rebalance = rebalance_dates[-1]
+            if last_rebalance in scores_df.index:
+                rebalance_scores = scores_df.loc[last_rebalance].dropna()
+            else:
+                idx = scores_df.index.get_indexer([last_rebalance], method="nearest")[0]
+                rebalance_scores = scores_df.iloc[idx].dropna()
 
-    # Enrich with name, sector, and website from ticker_info
+    # N selector — only show slider when there are near-misses to reveal
+    max_n = min(len(last_scores), 50) if not last_scores.empty else n_held
+    if max_n > n_held:
+        n_show = st.slider(
+            "Show top N by signal score",
+            min_value=n_held, max_value=max_n, value=n_held, step=1,
+            key="holdings_top_n",
+            help=f"Currently held: {n_held}. Increase to see near-misses.",
+        )
+    else:
+        n_show = n_held
+
+    top_n = last_scores.head(n_show).index.tolist() if not last_scores.empty else list(held_tickers)
+
+    # Fetch price-derived stats for near-miss tickers from yfinance
+    near_miss_tickers = [t for t in top_n if t not in held_tickers]
+    near_miss_stats = (
+        _fetch_price_stats(tuple(near_miss_tickers), risk_window)
+        if near_miss_tickers else pd.DataFrame()
+    )
+
+    # Build a unified row for each ticker in top-N
+    nm_ret_col = return_nm_col or f"return_{risk_window}m"
+    rows = []
+    for t in top_n:
+        is_held = t in held_tickers
+        if is_held:
+            row = holdings.loc[t].to_dict()
+        else:
+            if not near_miss_stats.empty and t in near_miss_stats.index:
+                s = near_miss_stats.loc[t]
+                row = {
+                    nm_ret_col: s.get(f"return_{risk_window}m"),
+                    "return_1m": s.get("return_1m"),
+                    "volatility": s.get("volatility"),
+                }
+            else:
+                row = {nm_ret_col: None, "return_1m": None, "volatility": None}
+        s_now = float(last_scores.get(t, float("nan"))) if not last_scores.empty else float("nan")
+        s_reb = float(rebalance_scores.get(t, float("nan"))) if not rebalance_scores.empty else float("nan")
+        row["score_rebalance"] = s_reb
+        row["score_now"] = s_now
+        row["score_delta"] = s_now - s_reb if not (pd.isna(s_now) or pd.isna(s_reb)) else float("nan")
+        row["status"] = "Held" if is_held else "Near Miss"
+        row["ticker"] = t
+        rows.append(row)
+
+    display = pd.DataFrame(rows).set_index("ticker")
+
+    # Fetch ticker_info for any near-miss tickers not already cached
+    known = set(ticker_info.index) if not ticker_info.empty else set()
+    extra = [t for t in top_n if t not in known]
+    if extra:
+        extra_info = _get_ticker_info(extra)
+        ticker_info = pd.concat([ticker_info, extra_info]) if not ticker_info.empty else extra_info
+
     if not ticker_info.empty:
         for col in ["name", "sector", "website"]:
             if col in ticker_info.columns:
-                display[col] = ticker_info[col]
+                display[col] = ticker_info[col].reindex(display.index)
 
-    # Identify the Nm return column
-    return_nm_col = next((c for c in display.columns if c.startswith("return_") and c != "return_1m"), None)
+    # Sort by current score descending (drives the top-N ranking)
+    if "score_now" in display.columns:
+        display = display.sort_values("score_now", ascending=False, na_position="last")
 
-    col_order = ["name", "sector", "score", return_nm_col, "return_1m", "volatility", "website"]
-    display = display[[c for c in col_order if c and c in display.columns]]
+    # Column order and rename
+    nm_col = return_nm_col or f"return_{risk_window}m"
+    col_order = [
+        "status", "name", "sector",
+        "score_rebalance", "score_now", "score_delta",
+        nm_col, "return_1m", "volatility", "website",
+    ]
+    display = display[[c for c in col_order if c in display.columns]]
     display.index.name = "Ticker"
 
-    rename = {}
-    if return_nm_col:
-        n = return_nm_col.replace("return_", "").replace("m", "")
-        rename[return_nm_col] = f"Return ({n}m)"
-    rename["return_1m"] = "Return (1m)"
-    rename["volatility"] = "Vol (ann.)"
-    rename["score"] = "Signal Score"
-    rename["website"] = "Website"
+    rename = {
+        "status": "Status",
+        "score_rebalance": "Score (rebalance)",
+        "score_now": "Score (now)",
+        "score_delta": "Δ Score",
+        "return_1m": "Return (1m)", "volatility": "Vol (ann.)", "website": "Website",
+    }
+    if nm_col in display.columns:
+        n = nm_col.replace("return_", "").replace("m", "")
+        rename[nm_col] = f"Return ({n}m)"
 
-    pct_cols = {rename.get(c, c) for c in [return_nm_col, "return_1m", "volatility"] if c in display.columns}
+    pct_cols = {rename.get(c, c) for c in [nm_col, "return_1m", "volatility"] if c in display.columns}
+    fmt = {c: "{:.1%}" for c in pct_cols}
+    fmt["Score (rebalance)"] = "{:.3f}"
+    fmt["Score (now)"] = "{:.3f}"
+    fmt["Δ Score"] = "{:+.3f}"
+
+    _day_fmt = "%#d" if os.name == "nt" else "%-d"
+    signal_date_str = signal_date.strftime(f"{_day_fmt} %b %Y") if signal_date is not None else "unknown"
+    rebalance_date_str = last_rebalance.strftime(f"{_day_fmt} %b %Y") if last_rebalance is not None else "unknown"
+    st.caption(
+        f"Signals scored as of **{signal_date_str}** · "
+        f"Portfolio holdings as of last rebalance **{rebalance_date_str}**. "
+        f"Near-miss stocks have high *current* scores but may not have ranked "
+        f"highly at the last rebalance — they are candidates for the next rebalance."
+    )
 
     col_config = {}
-    if "Website" in rename.values() and "website" in display.columns:
+    if "website" in display.columns:
         col_config["Website"] = st.column_config.LinkColumn(display_text="Visit site")
 
-    fmt = {c: "{:.1%}" for c in pct_cols}
-    if "Signal Score" in rename.values() and "score" in holdings.columns or (scores_df is not None):
-        fmt["Signal Score"] = "{:.3f}"
+    def _style_status(row):
+        if row.get("Status") == "Held":
+            return ["background-color: #eaf4ea"] * len(row)
+        return [""] * len(row)
 
     st.dataframe(
         display.rename(columns=rename).reset_index()
-        .style.format(fmt, na_rep="—"),
+        .style.apply(_style_status, axis=1).format(fmt, na_rep="—"),
         hide_index=True,
         use_container_width=True,
         column_config=col_config if col_config else None,
@@ -550,10 +723,10 @@ def _render_portfolio(data: dict) -> None:
     holdings = data.get("holdings_stats")
     current_tickers = holdings.index.tolist() if holdings is not None else []
     holdings_info = _get_ticker_info(current_tickers) if current_tickers else ticker_info
-    _render_holdings_table(data, holdings_info)
+    _render_holdings_table(data, ticker_info)  # pass broad info so near-misses are pre-cached
 
     with st.expander("Fundamentals"):
-        _render_fundamentals_expander(holdings_info)
+        _render_fundamentals_expander(holdings_info)  # fundamentals stay current-holdings only
 
     st.divider()
     col_to, col_cost = st.columns(2)
@@ -602,8 +775,19 @@ def _render_attribution(data: dict) -> None:
 
     # ── Contribution vs standalone return ─────────────────────────────────────
     st.subheader("Contribution to Portfolio vs Stock Return While Held")
+    n_stocks = len(total_by_stock)
+    if n_stocks > 5:
+        top_n_contrib = st.slider(
+            "Show top / bottom N contributors", 3, n_stocks, min(10, n_stocks), key="contrib_top_n",
+        )
+    else:
+        top_n_contrib = n_stocks
+    n_show = min(top_n_contrib, n_stocks)
+    top_idx = total_by_stock.head(n_show).index.tolist()
+    bot_idx = total_by_stock.tail(n_show).index.tolist()
+    show_idx = list(dict.fromkeys(top_idx + bot_idx))
     st.plotly_chart(
-        contribution_vs_return_chart(total_by_stock, stock_returns),
+        contribution_vs_return_chart(total_by_stock[show_idx], stock_returns.reindex(show_idx)),
         use_container_width=True,
     )
 
@@ -684,7 +868,15 @@ def _run_label(row) -> str:
     t = getattr(row, "n_tranches", None)
     if t and str(t) not in ("None", "nan", "", "1"):
         parts.append(f"{int(t)}tr")
-    return f"{row.run_name} ({', '.join(parts)})"
+    vm = getattr(row, "vol_method", None)
+    if vm and str(vm) not in ("None", "nan", ""):
+        va = getattr(row, "vol_adjust", None)
+        if va:
+            parts.append(str(vm))
+    # Prefix with strategy_name when it carries meaningful identity (e.g. sweep variant labels)
+    sn = getattr(row, "strategy_name", None)
+    prefix = f"{sn} · " if sn and str(sn) not in ("None", "nan", "") else ""
+    return f"{prefix}{row.run_name} ({', '.join(parts)})"
 
 
 def _render_compare(db_path: str) -> None:
@@ -695,31 +887,41 @@ def _render_compare(db_path: str) -> None:
 
     col1, col2, col3 = st.columns([2, 1, 1])
     with col1:
-        signal_options = sorted(runs["signal_name"].dropna().unique().tolist())
-        selected_signals = st.multiselect("Strategies", signal_options, default=signal_options)
+        # Prefer strategy_name for filtering (sweep variant labels); fall back to signal_name
+        use_strategy_col = (
+            "strategy_name" in runs.columns
+            and runs["strategy_name"].dropna().nunique() > 1
+        )
+        filter_col = "strategy_name" if use_strategy_col else "signal_name"
+        strategy_options = sorted(runs[filter_col].dropna().unique().tolist())
+        selected_strategies = st.multiselect("Strategies", strategy_options, default=strategy_options)
     with col2:
         sort_col = st.selectbox(
             "Sort by",
             ["sharpe", "cagr", "volatility", "sortino", "excess_cagr", "information_ratio", "max_drawdown"],
         )
     with col3:
-        period_options = ["All", "IS only", "OOS only"]
+        period_options = ["All", "Non-WF only", "IS only", "OOS only"]
         period_filter = st.selectbox("Period", period_options)
 
-    active_signals = selected_signals if selected_signals else signal_options
-    filtered = runs[runs["signal_name"].isin(active_signals)]
-    if period_filter == "IS only" and "wf_period" in filtered.columns:
+    active_strategies = selected_strategies if selected_strategies else strategy_options
+    filtered = runs[runs[filter_col].isin(active_strategies)]
+    if period_filter == "Non-WF only" and "wf_period" in filtered.columns:
+        filtered = filtered[filtered["wf_period"].isna()]
+    elif period_filter == "IS only" and "wf_period" in filtered.columns:
         filtered = filtered[filtered["wf_period"] == "is"]
     elif period_filter == "OOS only" and "wf_period" in filtered.columns:
         filtered = filtered[filtered["wf_period"] == "oos"]
+
     if sort_col in filtered.columns:
         filtered = filtered.sort_values(sort_col, ascending=False).reset_index(drop=True)
 
     display_cols = [
-        "run_name", "created_at",
+        "run_name", "strategy_name", "created_at",
         "wf_period", "wf_group",
         "signal_name", "lookback_months", "skip_recent_months",
         "n_positions", "rebalance", "weighting", "n_tranches", "blend_lookbacks",
+        "vol_method", "vol_window", "ewma_lambda",
         "cagr", "volatility", "sharpe", "sortino",
         "max_drawdown", "excess_cagr", "information_ratio",
         "avg_turnover", "annual_cost_drag", "mean_ic", "icir", "ic_tstat",
@@ -755,8 +957,10 @@ def _render_compare(db_path: str) -> None:
     selected_rows = selection.selection.rows if selection and selection.selection else []
     if selected_rows and "run_dir" in filtered_display.columns:
         chosen_dir = filtered_display.iloc[selected_rows[0]]["run_dir"]
-        if pd.notna(chosen_dir):
+        if pd.notna(chosen_dir) and st.session_state.get("drill_run_dir") != chosen_dir:
             st.session_state["drill_run_dir"] = chosen_dir
+            st.rerun()
+
     current_drill = st.session_state.get("drill_run_dir", "")
     if current_drill:
         drill_label = next(
@@ -772,7 +976,7 @@ def _render_compare(db_path: str) -> None:
     _all_metrics = [c for c in ["cagr", "volatility", "sharpe", "sortino", "max_drawdown",
                                  "excess_cagr", "avg_turnover", "annual_cost_drag", "information_ratio", "mean_ic", "ic_tstat"]
                     if c in filtered.columns]
-    _cat_cols = [c for c in ["signal_name", "rebalance", "weighting", "n_tranches"]
+    _cat_cols = [c for c in ["strategy_name", "signal_name", "vol_method", "rebalance", "weighting", "n_tranches"]
                  if c in filtered.columns and filtered[c].nunique() > 1]
     if _all_metrics:
         sc1, sc2, sc3 = st.columns(3)
@@ -790,8 +994,8 @@ def _render_compare(db_path: str) -> None:
         st.plotly_chart(strategy_scatter(filtered, x_metric, y_metric, color_by), use_container_width=True)
 
     # ── Sweep Analysis ─────────────────────────────────────────────────────────
-    _sweep_params = [c for c in ["signal_name", "lookback_months", "n_positions", "rebalance",
-                                  "weighting", "n_tranches", "blend_lookbacks"]
+    _sweep_params = [c for c in ["strategy_name", "signal_name", "vol_method", "lookback_months",
+                                  "n_positions", "rebalance", "weighting", "n_tranches", "blend_lookbacks"]
                      if c in filtered.columns and filtered[c].nunique() > 1]
     _sweep_metrics = [c for c in ["sharpe", "cagr", "volatility", "sortino", "max_drawdown",
                                    "excess_cagr", "information_ratio", "avg_turnover", "annual_cost_drag", "mean_ic", "icir", "ic_tstat"]
@@ -807,11 +1011,15 @@ def _render_compare(db_path: str) -> None:
             st.caption("Parameter Sensitivity")
             sens_param = st.selectbox("Parameter", _sweep_params, key="sens_param")
             sens_metric = st.selectbox("Metric", _sweep_metrics, key="sens_metric")
+            multi_strategy = (
+                "strategy_name" in filtered.columns and filtered["strategy_name"].nunique() > 1
+            )
             multi_signal = "signal_name" in filtered.columns and filtered["signal_name"].nunique() > 1
+            group_by_col = "strategy_name" if multi_strategy else ("signal_name" if multi_signal else None)
             st.plotly_chart(
                 sweep_sensitivity_chart(
                     filtered, sens_param, sens_metric,
-                    group_by="signal_name" if multi_signal else None,
+                    group_by=group_by_col,
                 ),
                 use_container_width=True,
             )
@@ -848,7 +1056,7 @@ def _render_compare(db_path: str) -> None:
         is_df = group_runs[group_runs["wf_period"] == "is"].copy()
         oos_df = group_runs[group_runs["wf_period"] == "oos"].copy()
 
-        key_cols = [c for c in ["lookback_months", "n_positions", "rebalance", "weighting"]
+        key_cols = [c for c in ["strategy_name", "lookback_months", "n_positions", "rebalance", "weighting"]
                     if c in is_df.columns and c in oos_df.columns]
 
         paired = (
@@ -901,6 +1109,31 @@ def _render_compare(db_path: str) -> None:
                 )
             else:
                 st.info("No paired IS/OOS data available.")
+
+        # ── IS vs OOS distribution ─────────────────────────────────────────────
+        if not paired.empty:
+            is_col = f"{scatter_metric}_is"
+            oos_col = f"{scatter_metric}_oos"
+            if is_col in paired.columns and oos_col in paired.columns:
+                st.caption(f"IS vs OOS **{scatter_metric}** distribution across configs")
+                _is_vals = paired[is_col].dropna()
+                _oos_vals = paired[oos_col].dropna()
+                _is_pct = scatter_metric in {"cagr", "max_drawdown", "excess_cagr"}
+                if not _is_vals.empty and not _oos_vals.empty:
+                    _is_med = float(_is_vals.median())
+                    _oos_med = float(_oos_vals.median())
+                    _fmt = "{:.1%}" if _is_pct else "{:.2f}"
+                    _delta = _oos_med - _is_med
+                    _delta_fmt = _fmt.format(_delta)
+                    st.caption(
+                        f"IS median: **{_fmt.format(_is_med)}** · "
+                        f"OOS median: **{_fmt.format(_oos_med)}** · "
+                        f"OOS − IS: **{_delta_fmt}**"
+                    )
+                st.plotly_chart(
+                    is_oos_histogram_chart(_is_vals, _oos_vals, scatter_metric, is_pct=_is_pct),
+                    use_container_width=True,
+                )
 
     # ── Visual comparison ──────────────────────────────────────────────────────
     if filtered.empty or "run_dir" not in filtered.columns:
@@ -988,6 +1221,21 @@ def _cached_current_prices(tickers: tuple[str, ...]) -> pd.Series:
     return fetch_current_prices(list(tickers))
 
 
+_T212_SAVE_PATH = Path(__file__).resolve().parents[2] / "data" / "t212_upload.csv"
+
+
+def _load_saved_t212() -> tuple[pd.DataFrame, pd.DataFrame] | None:
+    """Return (positions, transactions) parsed from the saved CSV, or None."""
+    if not _T212_SAVE_PATH.exists():
+        return None
+    import io as _io
+    raw = _T212_SAVE_PATH.read_bytes()
+    return (
+        parse_t212_csv(_io.BytesIO(raw)),
+        parse_t212_transactions(_io.BytesIO(raw)),
+    )
+
+
 def _render_my_portfolio(db_path: str) -> None:
     """Actual portfolio tracker: T212 CSV → positions, P&L, rebalancing guidance."""
 
@@ -1004,11 +1252,39 @@ def _render_my_portfolio(db_path: str) -> None:
     uploaded = st.file_uploader("Upload Trading212 export CSV", type="csv", key="t212_upload")
     if uploaded is not None:
         try:
-            positions = parse_t212_csv(uploaded)
+            raw_bytes = uploaded.read()
+            import io as _io
+            positions = parse_t212_csv(_io.BytesIO(raw_bytes))
+            transactions = parse_t212_transactions(_io.BytesIO(raw_bytes))
             st.session_state["t212_positions"] = positions
+            st.session_state["t212_transactions"] = transactions
+            # Persist raw bytes so a browser refresh doesn't require re-upload.
+            _T212_SAVE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            _T212_SAVE_PATH.write_bytes(raw_bytes)
         except ValueError as e:
             st.error(f"Could not parse CSV: {e}")
             return
+
+    # If nothing in session but a saved copy exists on disk, reload it.
+    if "t212_positions" not in st.session_state and _T212_SAVE_PATH.exists():
+        try:
+            loaded = _load_saved_t212()
+            if loaded is not None:
+                st.session_state["t212_positions"], st.session_state["t212_transactions"] = loaded
+        except ValueError as e:
+            st.warning(f"Saved T212 CSV could not be parsed: {e}. Please re-upload.")
+
+    # Status line: show what's currently loaded and offer a clear-saved option.
+    if _T212_SAVE_PATH.exists():
+        import datetime as _dt
+        _mtime = _dt.datetime.fromtimestamp(_T212_SAVE_PATH.stat().st_mtime)
+        _c1, _c2 = st.columns([4, 1])
+        _c1.caption(f"Using saved upload from **{_mtime:%Y-%m-%d %H:%M}** · re-upload above to replace.")
+        if _c2.button("Clear saved", key="t212_clear"):
+            _T212_SAVE_PATH.unlink(missing_ok=True)
+            st.session_state.pop("t212_positions", None)
+            st.session_state.pop("t212_transactions", None)
+            st.rerun()
 
     positions: pd.DataFrame | None = st.session_state.get("t212_positions")
 
@@ -1232,6 +1508,624 @@ def _render_my_portfolio(db_path: str) -> None:
         for t in actual_only:
             st.write(t)
 
+    # ── Realised Correlation ───────────────────────────────────────────────────
+    st.divider()
+    st.subheader("Realised Correlation")
+
+    if len(tickers) < 2:
+        st.info("At least 2 holdings required for correlation analysis.")
+    else:
+        import plotly.graph_objects as _go_corr
+        import numpy as _np
+
+        _window_opts = {"1 month": 21, "3 months": 63, "6 months": 126, "1 year": 252}
+        _win_label = st.selectbox(
+            "Lookback window", list(_window_opts.keys()), index=1, key="corr_window",
+        )
+        _win_days = _window_opts[_win_label]
+
+        # Fetch enough history for both the heatmap window and the rolling series.
+        _corr_start = (
+            pd.Timestamp.today() - pd.Timedelta(days=max(_win_days * 3, 400))
+        ).strftime("%Y-%m-%d")
+        with st.spinner("Fetching price history for correlation…"):
+            _corr_prices = _cached_prices_since(tuple(sorted(tickers)), _corr_start)
+
+        if _corr_prices.empty:
+            st.info("Could not fetch price history for correlation analysis.")
+        else:
+            _corr_rets = _corr_prices.pct_change().dropna(how="all")
+
+            # Correlation matrix over the selected window
+            _recent = _corr_rets.tail(_win_days).dropna(axis=1, how="any")
+
+            if _recent.shape[1] >= 2 and len(_recent) >= 5:
+                _corr_mat = _recent.corr()
+
+                _col_cm, _col_ts = st.columns(2)
+
+                with _col_cm:
+                    st.caption(f"Correlation matrix — last {_win_label}")
+                    _hm = _go_corr.Figure(_go_corr.Heatmap(
+                        z=_corr_mat.values,
+                        x=_corr_mat.columns.tolist(),
+                        y=_corr_mat.index.tolist(),
+                        zmin=-1, zmax=1,
+                        colorscale="RdBu",
+                        text=[[f"{v:.2f}" for v in row] for row in _corr_mat.values],
+                        texttemplate="%{text}",
+                        textfont=dict(size=10),
+                        hovertemplate="%{y} / %{x}: %{z:.2f}<extra></extra>",
+                    ))
+                    _hm.update_layout(
+                        height=max(300, len(_corr_mat) * 42 + 60),
+                        margin=dict(l=60, r=20, t=20, b=60),
+                        template="plotly_white",
+                    )
+                    st.plotly_chart(_hm, use_container_width=True)
+
+                with _col_ts:
+                    st.caption(f"Average pairwise correlation — rolling {_win_label}")
+                    _roll_corr: list[float] = []
+                    _roll_dates: list = []
+                    _valid_cols = _corr_rets.dropna(axis=1, how="all").columns
+                    _r = _corr_rets[_valid_cols]
+                    for _i in range(_win_days - 1, len(_r)):
+                        _w = _r.iloc[_i - _win_days + 1: _i + 1].dropna(axis=1)
+                        if _w.shape[1] < 2:
+                            continue
+                        _cm = _w.corr().values
+                        _iu = _np.triu_indices(_cm.shape[0], k=1)
+                        _roll_corr.append(float(_np.mean(_cm[_iu])))
+                        _roll_dates.append(_r.index[_i])
+
+                    if _roll_corr:
+                        _ac_fig = _go_corr.Figure(_go_corr.Scatter(
+                            x=_roll_dates, y=_roll_corr,
+                            mode="lines",
+                            line=dict(color="#4C72B0", width=1.5),
+                            hovertemplate="Avg corr: %{y:.2f}<extra></extra>",
+                        ))
+                        _ac_fig.add_hline(y=0, line_color="#cccccc", line_width=0.8)
+                        _ac_fig.update_layout(
+                            height=max(300, len(_corr_mat) * 42 + 60),
+                            yaxis_title="Avg pairwise correlation",
+                            yaxis_range=[-1, 1],
+                            margin=dict(l=60, r=20, t=20, b=40),
+                            template="plotly_white",
+                            hovermode="x unified",
+                        )
+                        st.plotly_chart(_ac_fig, use_container_width=True)
+                    else:
+                        st.info("Not enough data for rolling correlation with selected window.")
+            else:
+                st.info(f"Not enough data for selected window ({_win_label}). Try a shorter period.")
+
+    # ── Live TWR reconstruction (shared by performance + reality-check) ───────
+    transactions: pd.DataFrame | None = st.session_state.get("t212_transactions")
+    twr: pd.Series | None = None
+    inception: pd.Timestamp | None = None
+    if transactions is not None and not transactions.empty:
+        inception = transactions["date"].min()
+        inception_str = inception.strftime("%Y-%m-%d")
+        all_tx_tickers = sorted(transactions["ticker"].unique().tolist())
+        with st.spinner("Fetching daily prices since inception…"):
+            daily_prices_all = _cached_prices_since(tuple(all_tx_tickers), inception_str)
+        if not daily_prices_all.empty:
+            _, twr_full = compute_portfolio_nav(transactions, daily_prices_all)
+            if not twr_full.empty:
+                twr = twr_full
+
+    # ── Performance Since Inception ────────────────────────────────────────────
+    if twr is not None and inception is not None:
+        _render_performance_since_inception(model_run_dir, db_path, twr, inception)
+
+        # ── Backtest Reality Check ─────────────────────────────────────────────
+        _render_backtest_reality_check(model_run_dir, twr, inception)
+
+
+def _render_performance_since_inception(
+    model_run_dir: str,
+    db_path: str,
+    twr: pd.Series,
+    inception: pd.Timestamp,
+) -> None:
+    """
+    Plot actual portfolio TWR vs model vs benchmark since the first trade date.
+
+    `twr` is the daily time-weighted return series (1.0 at inception),
+    reconstructed by the caller so it can be shared with other sections.
+    All series are indexed to 100 at inception for easy comparison.
+
+    Model returns are sourced from the most recent run in the DB whose data
+    covers the inception date, so the chart stays current without requiring
+    the user to manually select the right run.
+
+    Benchmark is always fetched fresh from yfinance.
+    """
+    import yaml as _yaml
+    import plotly.graph_objects as go
+    from pathlib import Path as _Path
+
+    st.divider()
+    st.subheader("Performance Since Inception")
+    st.caption(f"Inception date (first trade): **{inception.date()}**")
+
+    inception_str = inception.strftime("%Y-%m-%d")
+    actual_indexed = (twr * 100).rename("Actual Portfolio")
+
+    # ── Model returns: auto-select most recent run covering inception ───────────
+    # Iterates runs newest-first and picks the first whose returns.csv has
+    # entries after inception. This means the chart updates automatically
+    # whenever a fresh run is generated, without the user changing the dropdown.
+    model_series = None
+    all_runs = list_runs(db_path)
+    recent_runs = all_runs[all_runs["run_dir"].notna()].sort_values("run_id", ascending=False)
+    for row in recent_runs.itertuples():
+        try:
+            candidate = load_run_returns(str(row.run_dir))
+            if candidate is None or "portfolio_returns_net" not in candidate.columns:
+                continue
+            mr_since = candidate["portfolio_returns_net"]
+            mr_since = mr_since[mr_since.index >= inception]
+            if mr_since.empty:
+                continue
+            model_cum = (1 + mr_since).cumprod()
+            model_series = (model_cum / model_cum.iloc[0] * 100).rename("Model")
+            break
+        except Exception:
+            continue
+
+    if model_series is None:
+        st.info(
+            "No model run found covering the live period. "
+            "Run `python -m src.main config/uk_smallcap_best.yaml` to generate one."
+        )
+
+    # ── Benchmark: always fetch fresh from yfinance ────────────────────────────
+    # Read benchmark ticker from the selected run's config so it works for any
+    # strategy and is always current regardless of when the run was generated.
+    bm_series = None
+    try:
+        run_cfg = _yaml.safe_load((_Path(model_run_dir) / "config.yaml").read_text())
+        bm_ticker = run_cfg.get("benchmark", {}).get("ticker")
+        bm_name = run_cfg.get("benchmark", {}).get("name", bm_ticker)
+    except Exception:
+        bm_ticker, bm_name = None, None
+
+    if bm_ticker:
+        bm_prices = _cached_prices_since((bm_ticker,), inception_str)
+        if not bm_prices.empty:
+            bm_col = bm_prices.iloc[:, 0].dropna()
+            if len(bm_col) > 1:
+                bm_ret = bm_col.pct_change().dropna()
+                bm_cum = (1 + bm_ret).cumprod()
+                bm_series = (bm_cum / bm_cum.iloc[0] * 100).rename(bm_name or "Benchmark")
+
+    # ── Chart ──────────────────────────────────────────────────────────────────
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=actual_indexed.index, y=actual_indexed.values,
+        mode="lines", name="Actual Portfolio",
+        line=dict(color="#2196F3", width=2),
+    ))
+    if model_series is not None:
+        fig.add_trace(go.Scatter(
+            x=model_series.index, y=model_series.values,
+            mode="lines", name="Model",
+            line=dict(color="#4CAF50", width=2, dash="dash"),
+        ))
+    if bm_series is not None:
+        fig.add_trace(go.Scatter(
+            x=bm_series.index, y=bm_series.values,
+            mode="lines", name=bm_series.name,
+            line=dict(color="#9E9E9E", width=1.5, dash="dot"),
+        ))
+    fig.add_hline(y=100, line_color="rgba(0,0,0,0.2)", line_dash="solid", line_width=1)
+    fig.update_layout(
+        yaxis_title="Indexed return (100 = inception)",
+        xaxis_title=None,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        margin=dict(t=40, b=20),
+        hovermode="x unified",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    # ── Summary metrics ────────────────────────────────────────────────────────
+    import numpy as _np_perf
+
+    actual_total = float(twr.iloc[-1] - 1) if len(twr) > 0 else float("nan")
+    model_total = float(model_series.iloc[-1] / 100 - 1) if model_series is not None else None
+    bm_total = float(bm_series.iloc[-1] / 100 - 1) if bm_series is not None else None
+
+    # Compute risk stats from daily TWR sub-period returns
+    daily_twr_rets = twr.pct_change().dropna()
+    if len(daily_twr_rets) >= 2:
+        ann_vol = float(daily_twr_rets.std() * _np_perf.sqrt(252))
+        running_max = twr.cummax()
+        max_dd = float((twr / running_max - 1).min())
+        sharpe = float(daily_twr_rets.mean() / daily_twr_rets.std() * _np_perf.sqrt(252)) if daily_twr_rets.std() > 0 else float("nan")
+    else:
+        ann_vol = max_dd = sharpe = float("nan")
+
+    n_days = len(twr)
+
+    # Row 1: return metrics
+    n_ret_cols = 1 + (1 if model_total is not None else 0) + (1 if bm_total is not None else 0) + 1
+    ret_cols = st.columns(n_ret_cols)
+    ret_cols[0].metric(
+        "Actual return",
+        f"{actual_total:.1%}" if not pd.isna(actual_total) else "—",
+    )
+    _ci = 1
+    if model_total is not None:
+        ret_cols[_ci].metric(
+            "Model return",
+            f"{model_total:.1%}",
+            delta=f"{actual_total - model_total:+.1%} vs model" if not pd.isna(actual_total) else None,
+        )
+        _ci += 1
+    if bm_total is not None:
+        ret_cols[_ci].metric(
+            "Benchmark return",
+            f"{bm_total:.1%}",
+            delta=f"{actual_total - bm_total:+.1%} vs benchmark" if not pd.isna(actual_total) else None,
+        )
+        _ci += 1
+    ret_cols[_ci].metric("Days tracked", str(n_days))
+
+    # Row 2: risk stats
+    r2c1, r2c2, r2c3 = st.columns(3)
+    r2c1.metric("Realised vol (ann.)", f"{ann_vol:.1%}" if not pd.isna(ann_vol) else "—")
+    r2c2.metric("Max drawdown", f"{max_dd:.1%}" if not pd.isna(max_dd) else "—")
+    r2c3.metric("Sharpe (ann.)", f"{sharpe:.2f}" if not pd.isna(sharpe) else "—",
+                help="Annualised Sharpe ratio assuming zero risk-free rate.")
+
+    st.caption(
+        "Return is time-weighted (TWR) — additional contributions do not inflate or "
+        "deflate the return figure. Model and benchmark are compounded from the "
+        "first period-end date on or after inception."
+    )
+
+
+def _render_backtest_reality_check(
+    model_run_dir: str,
+    twr: pd.Series,
+    inception: pd.Timestamp,
+) -> None:
+    """
+    Compare live performance against the empirical distribution of same-length
+    rolling windows from the selected model backtest.
+
+    Answers "how likely is my realised performance given the backtest?" by
+    computing rolling N-month windows from `portfolio_returns_net` and marking
+    the live value on each distribution (cumulative return, realised vol, Sharpe).
+
+    Rationale: the model backtest is the null under which we evaluate the live
+    quarter. If the live value sits at (say) the 5th percentile of the backtest
+    distribution, either the world has changed or the backtest was optimistic —
+    both are reasons to re-evaluate trust in the model.
+    """
+    import numpy as _np
+    from src.analytics.distribution import (
+        percentile_rank,
+        rolling_window_returns,
+        rolling_window_stat,
+    )
+
+    st.divider()
+    st.subheader("Backtest Reality Check")
+
+    model_rets = load_run_returns(model_run_dir)
+    if model_rets is None or "portfolio_returns_net" not in model_rets.columns:
+        st.info("Selected model run has no returns data.")
+        return
+
+    backtest_monthly = model_rets["portfolio_returns_net"].dropna()
+    if len(backtest_monthly) < 6:
+        st.info("Model backtest too short to form a distribution.")
+        return
+
+    live_days = len(twr)
+    n_months = max(1, int(round(live_days / 21)))
+
+    # If the live window is longer than the backtest itself, we can't build a
+    # distribution — fall back to a warning rather than silently misleading.
+    if n_months >= len(backtest_monthly):
+        st.warning(
+            f"Live period ({live_days} trading days ≈ {n_months} months) is "
+            f"longer than the model backtest ({len(backtest_monthly)} months). "
+            "Cannot build a rolling-window distribution."
+        )
+        return
+
+    st.caption(
+        f"Comparing your live **{live_days}-day** (~{n_months}-month) performance against "
+        f"every rolling {n_months}-month window of the selected model backtest "
+        f"({len(backtest_monthly)} monthly observations total)."
+    )
+
+    # ── Live scalars over the tracked period ──────────────────────────────────
+    live_return = float(twr.iloc[-1] - 1)
+    daily_rets = twr.pct_change().dropna()
+    if len(daily_rets) >= 2 and daily_rets.std() > 0:
+        live_vol = float(daily_rets.std() * _np.sqrt(252))
+        live_sharpe = float(daily_rets.mean() / daily_rets.std() * _np.sqrt(252))
+    else:
+        live_vol = float("nan")
+        live_sharpe = float("nan")
+
+    # ── Backtest distributions over rolling N-month windows ───────────────────
+    dist_ret = rolling_window_returns(backtest_monthly, n_months)
+    dist_vol = (
+        rolling_window_stat(backtest_monthly, n_months, "vol", freq="M")
+        if n_months > 1 else pd.Series(dtype=float)
+    )
+    dist_sharpe = (
+        rolling_window_stat(backtest_monthly, n_months, "sharpe", freq="M")
+        if n_months > 1 else pd.Series(dtype=float)
+    )
+
+    # ── Summary metric row ────────────────────────────────────────────────────
+    pct_ret = percentile_rank(dist_ret, live_return)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Live return", f"{live_return:.1%}")
+    m2.metric("Backtest median", f"{dist_ret.median():.1%}" if not dist_ret.empty else "—")
+    m3.metric(
+        "Live percentile",
+        f"{pct_ret:.0%}" if not pd.isna(pct_ret) else "—",
+        help="Fraction of backtest windows with a return ≤ live. Lower = live is more unusual on the downside.",
+    )
+    m4.metric(
+        "Windows sampled",
+        str(len(dist_ret)),
+        help="Number of overlapping rolling windows drawn from the backtest.",
+    )
+
+    # ── Three side-by-side distribution charts ────────────────────────────────
+    c_ret, c_vol, c_sh = st.columns(3)
+    with c_ret:
+        st.caption("Cumulative return")
+        st.plotly_chart(
+            distribution_with_marker_chart(
+                dist_ret, live_return, "Live", "Return", is_pct=True,
+            ),
+            use_container_width=True,
+        )
+    with c_vol:
+        st.caption("Realised vol (annualised)")
+        if not dist_vol.empty and not pd.isna(live_vol):
+            st.plotly_chart(
+                distribution_with_marker_chart(
+                    dist_vol, live_vol, "Live", "Vol", is_pct=True,
+                ),
+                use_container_width=True,
+            )
+        else:
+            st.info("Not enough data for vol distribution.")
+    with c_sh:
+        st.caption("Sharpe (annualised)")
+        if not dist_sharpe.empty and not pd.isna(live_sharpe):
+            st.plotly_chart(
+                distribution_with_marker_chart(
+                    dist_sharpe, live_sharpe, "Live", "Sharpe", is_pct=False,
+                ),
+                use_container_width=True,
+            )
+        else:
+            st.info("Not enough data for Sharpe distribution.")
+
+    st.caption(
+        "Backtest distributions use overlapping rolling windows, so the samples are not "
+        "statistically independent — treat percentiles as descriptive, not a formal p-value. "
+        "If your live percentile is very low across all three panels, the backtest may be "
+        "over-fit or the market regime has shifted."
+    )
+
+
+@st.cache_data(ttl=3600)
+def _cached_prices_since(tickers: tuple[str, ...], start_date: str) -> pd.DataFrame:
+    """Cached daily price download from start_date to today. Refreshes hourly."""
+    return fetch_prices_since(list(tickers), start_date)
+
+
+# ── Overlay Evaluation ────────────────────────────────────────────────────────
+
+def _render_overlay_eval(db_path: str) -> None:
+    from src.experiments.overlay_eval import DEFAULT_OVERLAY_CONFIGS, overlay_summary
+
+    st.markdown(
+        "Test whether risk management overlays add value **on average** across your "
+        "existing strategies. Select baseline runs below, choose overlay presets, then "
+        "run the evaluation. Delta metrics show overlay minus baseline (positive = better "
+        "for return/ratio metrics; negative = better for drawdown/vol)."
+    )
+
+    runs = list_runs(db_path)
+    if runs.empty:
+        st.info("No runs in database. Run some strategies first.")
+        return
+
+    # Only offer baseline runs (no overlay already applied)
+    if "overlay_type" in runs.columns:
+        baseline_mask = runs["overlay_type"].isna() | (runs["overlay_type"] == "")
+        baseline_runs = runs[baseline_mask]
+    else:
+        baseline_runs = runs
+
+    if baseline_runs.empty:
+        st.info("No baseline runs (without overlay) found in database.")
+        return
+
+    # ── Run selector ───────────────────────────────────────────────────────────
+    st.subheader("1. Select baseline runs to evaluate")
+
+    dir_map = {
+        _run_label(row): row.run_dir
+        for row in baseline_runs.itertuples()
+        if pd.notna(getattr(row, "run_dir", None))
+    }
+    all_labels = list(dir_map.keys())
+    selected_labels = st.multiselect(
+        "Baseline runs",
+        options=all_labels,
+        default=all_labels[:min(5, len(all_labels))],
+        help="Select the strategies you want to test overlays against.",
+    )
+
+    # ── Overlay preset selector ────────────────────────────────────────────────
+    st.subheader("2. Choose overlay presets")
+    st.caption(
+        "These parameters are pre-specified by practitioner convention — not tuned to your data. "
+        "Comparing across all of them lets you see if any broad category (stop-loss vs MA) "
+        "consistently adds value."
+    )
+
+    preset_labels = [ov["label"] for ov in DEFAULT_OVERLAY_CONFIGS]
+    selected_presets = st.multiselect(
+        "Overlay presets",
+        options=preset_labels,
+        default=preset_labels,
+    )
+    overlay_configs = [ov for ov in DEFAULT_OVERLAY_CONFIGS if ov["label"] in selected_presets]
+
+    if not selected_labels:
+        st.warning("Select at least one baseline run.")
+        return
+    if not overlay_configs:
+        st.warning("Select at least one overlay preset.")
+        return
+
+    run_dirs = [dir_map[l] for l in selected_labels]
+    n_jobs = len(run_dirs) * len(overlay_configs)
+    st.info(
+        f"**{len(run_dirs)} baseline runs × {len(overlay_configs)} overlay presets = "
+        f"{n_jobs} backtests to run.** Prices are downloaded once per unique universe config."
+    )
+
+    # ── Run button ─────────────────────────────────────────────────────────────
+    st.subheader("3. Run evaluation")
+
+    if st.button("▶  Run Overlay Evaluation", use_container_width=True, type="primary"):
+        log_placeholder = st.empty()
+        with st.spinner(f"Running {n_jobs} overlay backtests..."):
+            try:
+                results_df = _run_overlay_eval(run_dirs, overlay_configs)
+                st.session_state["overlay_eval_results"] = results_df
+                log_placeholder.empty()
+                st.success(f"Done — {len(results_df)} (strategy, overlay) pairs evaluated.")
+            except Exception as e:
+                st.error(f"Evaluation failed: {e}")
+                return
+
+    # ── Results ────────────────────────────────────────────────────────────────
+    results_df: pd.DataFrame | None = st.session_state.get("overlay_eval_results")
+    if results_df is None or results_df.empty:
+        st.info("Results will appear here after running the evaluation.")
+        return
+
+    st.divider()
+    st.subheader("4. Results")
+
+    summary = overlay_summary(results_df)
+
+    # ── Summary table ──────────────────────────────────────────────────────────
+    st.markdown("**Summary across strategies** — median delta and % of strategies improved")
+
+    _KEY_METRICS = ["Sharpe", "Calmar", "MaxDrawdown", "CAGR", "Sortino", "Volatility"]
+    summary_display_cols = (
+        [f"median_delta_{m}" for m in _KEY_METRICS if f"median_delta_{m}" in summary.columns]
+        + [f"pct_improved_{m}" for m in _KEY_METRICS if f"pct_improved_{m}" in summary.columns]
+        + ["n_strategies"]
+    )
+    summary_display = summary[[c for c in summary_display_cols if c in summary.columns]].copy()
+
+    # Friendly column names
+    rename = {}
+    for m in _KEY_METRICS:
+        rename[f"median_delta_{m}"] = f"Δ {m} (median)"
+        rename[f"pct_improved_{m}"] = f"% improved {m}"
+    rename["n_strategies"] = "N strategies"
+
+    pct_fmt = {rename[c]: "{:.0%}" for c in summary_display.columns if "pct_improved" in c}
+    delta_pct = {rename[c]: "{:+.2%}" for c in summary_display.columns
+                 if "median_delta" in c and any(m in c for m in ("CAGR", "MaxDrawdown", "Volatility", "ExcessCAGR"))}
+    delta_ratio = {rename[c]: "{:+.3f}" for c in summary_display.columns
+                   if "median_delta" in c and any(m in c for m in ("Sharpe", "Sortino", "Calmar", "InformationRatio"))}
+    fmt = {**pct_fmt, **delta_pct, **delta_ratio}
+
+    st.dataframe(
+        summary_display.rename(columns=rename).style.format(fmt, na_rep="—"),
+        use_container_width=True,
+    )
+
+    # ── Bar chart: median delta-Sharpe and delta-MaxDD across overlay presets ──
+    st.divider()
+    st.markdown("**Median improvement across strategies by overlay preset**")
+
+    chart_col1, chart_col2 = st.columns(2)
+
+    with chart_col1:
+        if "median_delta_Sharpe" in summary.columns:
+            import plotly.graph_objects as go
+            fig = go.Figure(go.Bar(
+                x=summary.index.tolist(),
+                y=summary["median_delta_Sharpe"].tolist(),
+                marker_color=["#2ecc71" if v > 0 else "#e74c3c"
+                               for v in summary["median_delta_Sharpe"].fillna(0)],
+                text=[f"{v:+.3f}" if pd.notna(v) else "—"
+                      for v in summary["median_delta_Sharpe"]],
+                textposition="outside",
+            ))
+            fig.update_layout(
+                title="Median Δ Sharpe (overlay − baseline)",
+                xaxis_title="Overlay preset",
+                yaxis_title="Δ Sharpe",
+                xaxis_tickangle=-30,
+                height=400,
+            )
+            fig.add_hline(y=0, line_dash="dash", line_color="grey")
+            st.plotly_chart(fig, use_container_width=True)
+
+    with chart_col2:
+        if "median_delta_MaxDrawdown" in summary.columns:
+            import plotly.graph_objects as go
+            fig2 = go.Figure(go.Bar(
+                x=summary.index.tolist(),
+                y=summary["median_delta_MaxDrawdown"].tolist(),
+                marker_color=["#2ecc71" if v < 0 else "#e74c3c"
+                               for v in summary["median_delta_MaxDrawdown"].fillna(0)],
+                text=[f"{v:+.1%}" if pd.notna(v) else "—"
+                      for v in summary["median_delta_MaxDrawdown"]],
+                textposition="outside",
+            ))
+            fig2.update_layout(
+                title="Median Δ Max Drawdown (overlay − baseline)",
+                xaxis_title="Overlay preset",
+                yaxis_title="Δ Max Drawdown",
+                xaxis_tickangle=-30,
+                height=400,
+            )
+            fig2.add_hline(y=0, line_dash="dash", line_color="grey")
+            st.plotly_chart(fig2, use_container_width=True)
+
+    # ── Detail table: all (strategy × overlay) pairs ───────────────────────────
+    st.divider()
+    with st.expander("Per-strategy detail"):
+        detail_cols = (
+            ["baseline_run", "overlay_label"]
+            + [f"delta_{m}" for m in _KEY_METRICS if f"delta_{m}" in results_df.columns]
+        )
+        detail = results_df[[c for c in detail_cols if c in results_df.columns]].copy()
+        detail_rename = {f"delta_{m}": f"Δ {m}" for m in _KEY_METRICS}
+        d_pct = {f"Δ {m}": "{:+.2%}" for m in ("CAGR", "MaxDrawdown", "Volatility", "ExcessCAGR") if f"Δ {m}" in detail_rename.values()}
+        d_ratio = {f"Δ {m}": "{:+.3f}" for m in ("Sharpe", "Sortino", "Calmar", "InformationRatio") if f"Δ {m}" in detail_rename.values()}
+        st.dataframe(
+            detail.rename(columns=detail_rename).style.format({**d_pct, **d_ratio}, na_rep="—"),
+            hide_index=True,
+            use_container_width=True,
+        )
+
 
 # ── Entry point ────────────────────────────────────────────────────────────────
 
@@ -1241,8 +2135,8 @@ def main() -> None:
 
     db_path, run_dir = _render_sidebar()
 
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
-        ["Strategy Comparison", "Overview", "Risk", "Portfolio", "Attribution", "Signal", "My Portfolio"]
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(
+        ["Strategy Comparison", "Overview", "Risk", "Portfolio", "Attribution", "Signal", "My Portfolio", "Overlay Evaluation"]
     )
 
     with tab1:
@@ -1250,6 +2144,9 @@ def main() -> None:
 
     with tab7:
         _render_my_portfolio(db_path)
+
+    with tab8:
+        _render_overlay_eval(db_path)
 
     if not run_dir:
         for tab in (tab2, tab3, tab4, tab5, tab6):

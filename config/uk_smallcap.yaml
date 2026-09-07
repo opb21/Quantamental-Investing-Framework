@@ -2,10 +2,10 @@ strategy_name: "momentum"
 
 market: UK
 start_date: "2015-01-01"
-end_date: "2026-02-01"
+end_date: "2026-12-31"
 
 universe:
-  file: "data/universe_uk_smallcap.csv"
+  file: "data/universe_uk_smallcap_2026-03.csv"
   ticker_column: "ticker"
   ticker_suffix: ".L"              # appended to each ticker for yfinance (LSE-listed stocks)
 
@@ -30,6 +30,7 @@ portfolio:
   n_positions: 12
   weighting: "equal"         # "equal" | "inv_vol" | "momentum_inv_vol"
   n_tranches: 1              # 1 = standard; 3 = staggered monthly (overlapping portfolios)
+  sector_cap: 0.3          # null = unconstrained; e.g. 0.30 = max 30% per sector
 
 costs:
   commission_bps: 10         # 0.10%

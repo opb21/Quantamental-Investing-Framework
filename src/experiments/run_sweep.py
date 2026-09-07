@@ -104,7 +104,7 @@ def run_sweep(sweep_cfg_path: str | Path) -> list[dict]:
     all_variants = _generate_variants(base_cfg, grid, named_variants)
 
     print(f"Loading prices for {len(all_variants)} variants (downloaded once)...")
-    prices, prices_daily, benchmark_returns = load_prices_for_config(base_cfg)
+    prices, prices_daily, volume, benchmark_returns = load_prices_for_config(base_cfg)
     print(f"Prices loaded. Running {len(all_variants)} variants...\n")
 
     results = []
@@ -120,7 +120,10 @@ def run_sweep(sweep_cfg_path: str | Path) -> list[dict]:
         )
         print(label)
         try:
-            result = run_pipeline(cfg, prices=prices, prices_daily=prices_daily, benchmark_returns=benchmark_returns)
+            result = run_pipeline(
+                cfg, prices=prices, prices_daily=prices_daily,
+                benchmark_returns=benchmark_returns, volume=volume,
+            )
             m = result["metrics"]
             print(
                 f"  CAGR={m.get('CAGR', float('nan')):.3f}  "

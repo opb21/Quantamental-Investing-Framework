@@ -6,30 +6,121 @@ import yfinance as yf
 FREQ_MAP = {"M": "ME", "Q": "QE", "SA": "6ME", "A": "YE", "Y": "YE"}
 
 
+def missing_tickers(data: pd.DataFrame, tickers: list[str]) -> list[str]:
+    """
+    Tickers that came back with no usable data — column absent or entirely NaN.
+
+    yfinance drops tickers intermittently. Because the blended momentum signal
+    is cross-sectionally z-scored, a silently dropped ticker shifts every other
+    stock's score, so a run can select a different portfolio purely on download
+    luck. Callers should report (or act on) what this returns rather than
+    assume the universe arrived intact.
+    """
+    return [
+        t for t in tickers
+        if t not in data.columns or data[t].notna().sum() == 0
+    ]
+
+
+def _extract_field(raw: pd.DataFrame, field: str, tickers: list[str]) -> pd.DataFrame:
+    """Pull one field out of a yfinance download, handling the 1-ticker shape."""
+    if isinstance(raw.columns, pd.MultiIndex):
+        # Multi-ticker download: columns are (field, ticker)
+        data = raw[field]
+    else:
+        # Single-ticker edge case: flat columns
+        data = raw[[field]].rename(columns={field: tickers[0]})
+    data.index = pd.to_datetime(data.index)
+    return data
+
+
+def _download_field(
+    tickers: list[str],
+    start: str,
+    end: str,
+    field: str,
+    retries: int = 1,
+) -> pd.DataFrame:
+    """
+    Download one field for `tickers`, re-requesting any that come back empty.
+
+    Failures are usually transient, and a retry of just the failed subset is
+    far cheaper than re-downloading the universe. Tickers that are genuinely
+    delisted stay missing and are surfaced by missing_tickers().
+    """
+    raw = yf.download(tickers, start=start, end=end, progress=False, auto_adjust=False)
+    data = _extract_field(raw, field, tickers)
+
+    for _ in range(max(int(retries), 0)):
+        failed = missing_tickers(data, tickers)
+        if not failed:
+            break
+        raw_retry = yf.download(failed, start=start, end=end, progress=False, auto_adjust=False)
+        if raw_retry.empty:
+            break
+        recovered = _extract_field(raw_retry, field, failed)
+        for t in recovered.columns:
+            if t in failed and recovered[t].notna().sum() > 0:
+                data[t] = recovered[t].reindex(data.index)
+
+    return data.dropna(how="all")
+
+
 def load_prices_yfinance(
     tickers: list[str],
     start: str,
     end: str,
     price_field: str = "Adj Close",
+    retries: int = 1,
 ) -> pd.DataFrame:
     """Return daily prices DataFrame indexed by date, columns=tickers."""
-    raw = yf.download(tickers, start=start, end=end, progress=False, auto_adjust=False)
+    return _download_field(tickers, start, end, price_field, retries=retries)
 
-    if isinstance(raw.columns, pd.MultiIndex):
-        # Multi-ticker download: columns are (field, ticker)
-        prices = raw[price_field]
-    else:
-        # Single-ticker edge case: flat columns
-        prices = raw[[price_field]].rename(columns={price_field: tickers[0]})
 
-    prices.index = pd.to_datetime(prices.index)
-    return prices.dropna(how="all")
+def load_volume_yfinance(
+    tickers: list[str],
+    start: str,
+    end: str,
+    retries: int = 1,
+) -> pd.DataFrame:
+    """
+    Return daily traded volume DataFrame indexed by date, columns=tickers.
+
+    Kept separate from load_prices_yfinance() so that price loading keeps its
+    existing signature and return shape. Note this issues its own download, so
+    fetching both prices and volume costs two round trips.
+
+    A ticker missing here fails the liquidity filter, so retrying matters as
+    much as it does for prices.
+    """
+    return _download_field(tickers, start, end, "Volume", retries=retries)
 
 
 def resample_prices(prices: pd.DataFrame, frequency: str = "M") -> pd.DataFrame:
-    """Resample to period end (e.g., month-end) using last available price."""
+    """
+    Resample to period end (e.g., month-end) using last available price.
+
+    A trailing period whose data stops before its final business day is
+    dropped. Without this, a month still in progress is labelled with its
+    month-end date and treated downstream as a completed observation —
+    producing a signal, and potentially a rebalance, from a handful of days
+    of data.
+
+    Completeness is tested against the period end rolled back to a business
+    day, so a period ending on a weekend is kept. A period whose final
+    business day is an exchange holiday is dropped until the next session;
+    omitting a real period is preferable to fabricating one.
+    """
     freq = FREQ_MAP.get(frequency, frequency)
-    return prices.resample(freq).last()
+    resampled = prices.resample(freq).last()
+
+    if len(resampled) == 0 or len(prices) == 0:
+        return resampled
+
+    last_business_day = pd.tseries.offsets.BDay().rollback(resampled.index[-1])
+    if prices.index[-1] < last_business_day:
+        resampled = resampled.iloc[:-1]
+    return resampled
 
 
 def clip_extreme_returns(prices: pd.DataFrame, threshold: float = 5.0) -> pd.DataFrame:

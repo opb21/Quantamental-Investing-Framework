@@ -18,10 +18,10 @@ variants:
     signal.vol_method: "rolling"
     signal.vol_window: null         # window = lookback × 21 days per component
 
-  - label: "rolling_static_252d"
+  - label: "rolling_static_60d"
     signal.vol_adjust: true
     signal.vol_method: "rolling"
-    signal.vol_window: 252          # fixed 252-day (~1yr) window for all components
+    signal.vol_window: 60          # fixed 252-day (~1yr) window for all components
 
   - label: "ewma_0.97"
     signal.vol_adjust: true

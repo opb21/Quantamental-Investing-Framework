@@ -1,0 +1,43 @@
+base_config: "config/uk_smallcap.yaml"
+
+# In-sample: 2015–2022, Out-of-sample: 2022–2026
+is_end_date: "2022-01-01"
+
+selection_metric: "sharpe"
+top_n: 3
+
+# Overrides applied to every variant
+base_overrides:
+  signal.name: "blend_momentum"
+  signal.lookbacks: [3, 6, 12]
+  signal.blend_weights: [1, 1, 1]
+  signal.skip_recent_months: 1
+
+# Vol scheme variants (same as vol_signal_sweep.yaml)
+variants:
+  - label: "no_vol_adj"
+    signal.vol_adjust: false
+
+  - label: "rolling_dynamic"
+    signal.vol_adjust: true
+    signal.vol_method: "rolling"
+    signal.vol_window: null
+
+  - label: "rolling_static_60d"
+    signal.vol_adjust: true
+    signal.vol_method: "rolling"
+    signal.vol_window: 60
+
+  - label: "ewma_0.97"
+    signal.vol_adjust: true
+    signal.vol_method: "ewma"
+    signal.ewma_lambda: 0.97
+
+  - label: "ewma_0.94"
+    signal.vol_adjust: true
+    signal.vol_method: "ewma"
+    signal.ewma_lambda: 0.94
+
+# Portfolio grid crossed with every variant: 5 × 3 = 15 IS runs
+grid:
+  portfolio.n_positions: [10, 20, 30]

@@ -104,7 +104,7 @@ def test_walk_forward_returns_structure(tmp_path):
     wf_cfg_path = _write_mock_config(tmp_path, str(base_path), top_n=2)
 
     with (
-        patch("src.experiments.walk_forward.load_prices_for_config", return_value=(prices, prices_daily, None)),
+        patch("src.experiments.walk_forward.load_prices_for_config", return_value=(prices, prices_daily, None, None)),
         patch("src.experiments.walk_forward.resolve_config_paths"),
         patch("src.experiments.walk_forward.run_pipeline", side_effect=mock_run_pipeline),
     ):
@@ -142,7 +142,7 @@ def test_walk_forward_top_n_respected(tmp_path):
     wf_cfg_path = _write_mock_config(tmp_path, str(base_path), top_n=2)
 
     with (
-        patch("src.experiments.walk_forward.load_prices_for_config", return_value=(prices, prices_daily, None)),
+        patch("src.experiments.walk_forward.load_prices_for_config", return_value=(prices, prices_daily, None, None)),
         patch("src.experiments.walk_forward.resolve_config_paths"),
         patch("src.experiments.walk_forward.run_pipeline", side_effect=mock_run_pipeline),
     ):
@@ -182,7 +182,7 @@ def test_walk_forward_oos_dates_correct(tmp_path):
     wf_cfg_path = _write_mock_config(tmp_path, str(base_path), is_end=is_end, top_n=1)
 
     with (
-        patch("src.experiments.walk_forward.load_prices_for_config", return_value=(prices, prices_daily, None)),
+        patch("src.experiments.walk_forward.load_prices_for_config", return_value=(prices, prices_daily, None, None)),
         patch("src.experiments.walk_forward.resolve_config_paths"),
         patch("src.experiments.walk_forward.run_pipeline", side_effect=mock_run_pipeline),
     ):
