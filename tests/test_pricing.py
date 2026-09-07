@@ -1,7 +1,9 @@
 import pandas as pd
 import numpy as np
 
-from src.data.pricing import resample_prices, clip_extreme_returns, missing_tickers
+from src.data.pricing import (
+    resample_prices, clip_extreme_returns, missing_tickers, drop_incomplete_period,
+)
 
 
 def _daily_prices(n_days: int = 60, tickers=("A", "B")) -> pd.DataFrame:
@@ -52,6 +54,30 @@ def test_resample_keeps_period_ending_on_weekend():
     prices = pd.DataFrame({"A": range(len(idx))}, index=idx)
     monthly = resample_prices(prices, frequency="M")
     assert monthly.index[-1] == pd.Timestamp("2020-05-31")
+
+
+def test_drop_incomplete_period_removes_stub():
+    resampled = pd.DataFrame({"A": [1.0, 2.0, 3.0]}, index=pd.date_range("2020-01-31", periods=3, freq="ME"))
+    # Data stops on 3 March, well before 31 March
+    out = drop_incomplete_period(resampled, pd.Timestamp("2020-03-03"))
+    assert out.index[-1] == pd.Timestamp("2020-02-29")
+
+
+def test_drop_incomplete_period_keeps_complete_period():
+    resampled = pd.DataFrame({"A": [1.0, 2.0]}, index=pd.date_range("2020-01-31", periods=2, freq="ME"))
+    out = drop_incomplete_period(resampled, pd.Timestamp("2020-02-28"))
+    assert len(out) == 2
+
+
+def test_drop_incomplete_period_accepts_series():
+    s = pd.Series([1.0, 2.0], index=pd.date_range("2020-01-31", periods=2, freq="ME"))
+    out = drop_incomplete_period(s, pd.Timestamp("2020-02-03"))
+    assert isinstance(out, pd.Series) and len(out) == 1
+
+
+def test_drop_incomplete_period_handles_empty():
+    empty = pd.DataFrame()
+    assert len(drop_incomplete_period(empty, pd.Timestamp("2020-01-01"))) == 0
 
 
 def test_missing_tickers_flags_absent_column():

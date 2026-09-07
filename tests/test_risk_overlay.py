@@ -527,9 +527,43 @@ class TestResampleDailyResults:
 
         resampled = resample_daily_results(results_daily, freq="M")
 
-        # There should be two monthly buckets (Jan + partial Feb)
-        assert len(resampled) >= 1
+        # Only January is complete; the partial February bucket is dropped
+        assert len(resampled) == 1
+        assert resampled.index[-1] == pd.Timestamp("2020-01-31")
         # Monthly net return > 0
         assert (resampled["portfolio_returns_net"] > 0).all()
         # Gross > net (costs are negative drag)
         assert (resampled["portfolio_returns"] >= resampled["portfolio_returns_net"]).all()
+
+    def test_drops_in_progress_final_month(self):
+        # Two full months plus four days of March
+        dates = pd.bdate_range("2020-01-01", "2020-03-04")
+        daily_ret = pd.Series(0.001, index=dates)
+        results_daily = pd.DataFrame({
+            "portfolio_returns": daily_ret,
+            "portfolio_returns_net": daily_ret,
+            "costs": pd.Series(0.0, index=dates),
+            "cumulative_net": (1 + daily_ret).cumprod(),
+            "turnover": pd.Series(0.0, index=dates),
+        })
+
+        resampled = resample_daily_results(results_daily, freq="M")
+
+        assert resampled.index[-1] == pd.Timestamp("2020-02-29"), (
+            "a four-day March must not be reported as a full month"
+        )
+
+    def test_keeps_final_month_when_complete(self):
+        dates = pd.bdate_range("2020-01-01", "2020-02-28")
+        daily_ret = pd.Series(0.001, index=dates)
+        results_daily = pd.DataFrame({
+            "portfolio_returns": daily_ret,
+            "portfolio_returns_net": daily_ret,
+            "costs": pd.Series(0.0, index=dates),
+            "cumulative_net": (1 + daily_ret).cumprod(),
+            "turnover": pd.Series(0.0, index=dates),
+        })
+
+        resampled = resample_daily_results(results_daily, freq="M")
+
+        assert resampled.index[-1] == pd.Timestamp("2020-02-29")

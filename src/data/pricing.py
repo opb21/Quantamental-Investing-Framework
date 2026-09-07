@@ -96,31 +96,42 @@ def load_volume_yfinance(
     return _download_field(tickers, start, end, "Volume", retries=retries)
 
 
-def resample_prices(prices: pd.DataFrame, frequency: str = "M") -> pd.DataFrame:
+def drop_incomplete_period(resampled, last_observation):
     """
-    Resample to period end (e.g., month-end) using last available price.
+    Drop a trailing period whose data does not reach its final business day.
 
-    A trailing period whose data stops before its final business day is
-    dropped. Without this, a month still in progress is labelled with its
-    month-end date and treated downstream as a completed observation —
-    producing a signal, and potentially a rebalance, from a handful of days
-    of data.
+    Resampling buckets by calendar period and labels each bucket with the
+    period end regardless of whether that period has finished. A month still
+    in progress therefore arrives labelled as a completed month-end and is
+    treated downstream as a full observation — producing a signal, a
+    rebalance, or a return figure from a handful of days of data.
 
     Completeness is tested against the period end rolled back to a business
     day, so a period ending on a weekend is kept. A period whose final
     business day is an exchange holiday is dropped until the next session;
     omitting a real period is preferable to fabricating one.
-    """
-    freq = FREQ_MAP.get(frequency, frequency)
-    resampled = prices.resample(freq).last()
 
-    if len(resampled) == 0 or len(prices) == 0:
+    Accepts a Series or DataFrame and returns the same type.
+    """
+    if len(resampled) == 0 or last_observation is None:
         return resampled
 
     last_business_day = pd.tseries.offsets.BDay().rollback(resampled.index[-1])
-    if prices.index[-1] < last_business_day:
-        resampled = resampled.iloc[:-1]
+    if pd.Timestamp(last_observation) < last_business_day:
+        return resampled.iloc[:-1]
     return resampled
+
+
+def resample_prices(prices: pd.DataFrame, frequency: str = "M") -> pd.DataFrame:
+    """
+    Resample to period end (e.g., month-end) using last available price.
+
+    An in-progress trailing period is dropped — see drop_incomplete_period().
+    """
+    freq = FREQ_MAP.get(frequency, frequency)
+    resampled = prices.resample(freq).last()
+    last_obs = prices.index[-1] if len(prices) else None
+    return drop_incomplete_period(resampled, last_obs)
 
 
 def clip_extreme_returns(prices: pd.DataFrame, threshold: float = 5.0) -> pd.DataFrame:

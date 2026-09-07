@@ -376,11 +376,17 @@ def resample_daily_results(results_daily: pd.DataFrame, freq: str = "M") -> pd.D
     """
     Compound daily backtest results to a periodic frequency for analytics.
 
+    An in-progress trailing period is dropped, so a stub month of a few days
+    is never reported as a full month's return or fed into the performance
+    metrics.
+
     Parameters
     ----------
     results_daily : output of backtest_long_only with daily prices/weights
     freq          : target frequency matching cfg["pricing"]["frequency"] (e.g. "M")
     """
+    from src.data.pricing import drop_incomplete_period
+
     _RULE = {"M": "ME", "Q": "QE", "Y": "YE"}
     rule = _RULE.get(freq, freq)
 
@@ -392,7 +398,7 @@ def resample_daily_results(results_daily: pd.DataFrame, freq: str = "M") -> pd.D
     costs = port_ret_net - port_ret
     turnover = results_daily["turnover"].resample(rule).sum()
 
-    return pd.DataFrame(
+    resampled = pd.DataFrame(
         {
             "portfolio_returns": port_ret,
             "costs": costs,
@@ -401,3 +407,6 @@ def resample_daily_results(results_daily: pd.DataFrame, freq: str = "M") -> pd.D
             "turnover": turnover,
         }
     )
+
+    last_obs = results_daily.index[-1] if len(results_daily) else None
+    return drop_incomplete_period(resampled, last_obs)
