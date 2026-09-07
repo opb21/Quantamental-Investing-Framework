@@ -42,7 +42,9 @@ signal:
   - 6
   - 12
   name: blend_momentum
-  normalise: rank            # "rank" (percentile, outlier-robust) | "zscore"
+  normalise: zscore          # "zscore" (keeps magnitude) | "rank" (percentile, outlier-robust)
+                             # rank tested 2026-09-07: CAGR 15.0% vs 20.8%, Sharpe 0.79 vs 1.01,
+                             # turnover 73% vs 62%. Magnitude carries real information here.
   skip_recent_months: 1
   vol_adjust: false
   vol_method: rolling
