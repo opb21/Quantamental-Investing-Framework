@@ -21,6 +21,12 @@ from src.io.trading212 import (
     parse_t212_transactions,
     compute_portfolio_nav,
 )
+from src.analytics.rankings import (
+    cohort_at,
+    cohort_rank_table,
+    rank_change,
+    rebalance_dates,
+)
 from src.dashboard.loader import (
     fetch_ticker_info,
     get_active_tickers,
@@ -697,6 +703,120 @@ def _render_stock_deepdive(data: dict, ticker_info: pd.DataFrame) -> None:
             st.info("Attribution data not available for this run.")
 
 
+def _render_rank_migration(
+    data: dict,
+    extra_cohorts: dict[str, list[str]] | None = None,
+    key_prefix: str = "rank",
+) -> None:
+    """
+    Show how a chosen set of stocks moved through the signal ranking over time.
+
+    Turnover says the portfolio changed; this says why. Pick a cohort — the
+    current model portfolio, the portfolio from N rebalances ago, or (where
+    available) actual holdings — and read its rank at each rebalance.
+
+    extra_cohorts lets a caller offer cohorts it alone can source, such as
+    Trading212 positions, without this function knowing where they came from.
+    """
+    scores = data.get("scores")
+    weights = data.get("weights")
+    if scores is None or scores.empty or weights is None or weights.empty:
+        st.info("This run has no saved signal scores, so rank history is unavailable.")
+        return
+
+    r_dates = rebalance_dates(weights)
+    if len(r_dates) == 0:
+        st.info("No rebalances found in this run.")
+        return
+
+    # Cohort options, newest model portfolio first, then any caller-supplied
+    # cohorts, then progressively older portfolios.
+    options: dict[str, list[str]] = {}
+    for i, d in enumerate(reversed(list(r_dates))):
+        if i == 0:
+            label = f"Model portfolio — current ({d:%d %b %Y})"
+        else:
+            label = f"Model portfolio — {i} rebalance{'s' if i > 1 else ''} ago ({d:%d %b %Y})"
+        options[label] = cohort_at(weights, d)
+    if extra_cohorts:
+        # Caller-supplied cohorts lead: in My Portfolio the actual book is the
+        # thing being asked about.
+        options = {**{k: v for k, v in extra_cohorts.items() if v}, **options}
+
+    c1, c2, c3 = st.columns([3, 1, 1])
+    with c1:
+        selected = st.selectbox("Cohort", list(options.keys()), key=f"{key_prefix}_cohort")
+    with c2:
+        max_periods = min(12, len(r_dates))
+        n_periods = st.slider(
+            "Periods", min_value=2, max_value=max(max_periods, 2),
+            value=min(4, max_periods), key=f"{key_prefix}_periods",
+            help="Number of rebalance dates to show, most recent last.",
+        )
+    with c3:
+        show_scores = st.toggle("Scores", value=False, key=f"{key_prefix}_scores",
+                                help="Show raw signal scores instead of ranks.")
+
+    cohort = options[selected]
+    if not cohort:
+        st.info("That cohort holds no positions.")
+        return
+
+    periods = list(r_dates[-n_periods:])
+    ranks = cohort_rank_table(scores, cohort, periods, values="rank")
+    table = cohort_rank_table(scores, cohort, periods, values="score") if show_scores else ranks
+
+    # Delta is measured in whatever is on display, so the arrow always matches
+    # the numbers next to it.
+    if show_scores and table.shape[1] >= 2:
+        delta = table.iloc[:, -1] - table.iloc[:, -2]
+    else:
+        delta = rank_change(ranks)
+
+    # A blank cell means "no score": either filtered out or too little history.
+    latest = ranks.iloc[:, -1]
+    known = [t for t in cohort if t in scores.columns]
+    ever_scored = scores[known].notna().any() if known else pd.Series(dtype=bool)
+
+    def _status(t: str) -> str:
+        if t not in scores.columns or not bool(ever_scored.get(t, False)):
+            return "no data"
+        return "filtered" if pd.isna(latest.get(t)) else ""
+
+    disp = table.copy()
+    disp.columns = [d.strftime("%d %b %y") for d in table.columns]
+    disp.insert(0, "Ticker", disp.index)
+    disp["Δ prior"] = delta.values
+    disp["Status"] = [_status(t) for t in table.index]
+
+    value_cols = [d.strftime("%d %b %y") for d in table.columns]
+    num_fmt = "{:.3f}" if show_scores else "{:.0f}"
+
+    def _color_delta(col):
+        out = []
+        for v in col:
+            if pd.isna(v) or v == 0:
+                out.append("")
+            elif v > 0:
+                out.append("background-color: #d4edda")   # moved up
+            else:
+                out.append("background-color: #f8d7da")   # moved down
+        return out
+
+    styled = (
+        disp.style
+        .apply(_color_delta, subset=["Δ prior"])
+        .format({**{c: num_fmt for c in value_cols}, "Δ prior": "{:+.0f}" if not show_scores else "{:+.3f}"},
+                na_rep="—")
+    )
+    st.dataframe(styled, hide_index=True, use_container_width=True)
+    st.caption(
+        "Rank 1 = strongest signal, across the eligible universe. "
+        "“—” means no score at that date: *filtered* (liquidity or under-offer screen) "
+        "or too little history. Δ compares the last two columns; positive = moved up."
+    )
+
+
 def _render_portfolio(data: dict) -> None:
     active = get_active_tickers(data["weights"])
     ticker_info = _get_ticker_info(active)
@@ -736,6 +856,14 @@ def _render_portfolio(data: dict) -> None:
     with col_cost:
         st.subheader("Transaction Cost Drag")
         st.plotly_chart(cost_drag_chart(data["returns"]), use_container_width=True)
+
+    st.divider()
+    st.subheader("Rank Migration")
+    st.caption(
+        "Where a portfolio's holdings sat in the signal ranking at each rebalance — "
+        "the detail behind the turnover figure above."
+    )
+    _render_rank_migration(data, key_prefix="portfolio_rank")
 
     st.divider()
     st.subheader("Stock Deep Dive")
@@ -1485,6 +1613,19 @@ def _render_my_portfolio(db_path: str) -> None:
         }, na_rep="—")
     )
     st.dataframe(styled, hide_index=True, use_container_width=True)
+
+    # ── Rank Migration ─────────────────────────────────────────────────────────
+    st.divider()
+    st.subheader("Rank Migration")
+    st.caption(
+        "How your actual holdings, or any past model portfolio, have moved through "
+        "the signal ranking of the run selected above."
+    )
+    _render_rank_migration(
+        model_data,
+        extra_cohorts={"My actual holdings": list(positions.index)},
+        key_prefix="t212_rank",
+    )
 
     # ── Holdings Overlap ───────────────────────────────────────────────────────
     st.divider()
