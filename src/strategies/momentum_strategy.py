@@ -35,6 +35,19 @@ def run_momentum_strategy(
     sig_cfg = cfg["signal"]
     port_cfg = cfg["portfolio"]
 
+    # --- Eligibility ---
+    # Computed before the signal so that ineligible tickers are removed from
+    # the cross-section prior to normalisation. A suspended stock with a
+    # corrupt price, or a name pinned under a takeover offer, would otherwise
+    # still shift the mean, standard deviation and ranks of every stock the
+    # model is genuinely choosing between.
+    filters_cfg = cfg.get("filters", {})
+    eligible = None
+    if filters_cfg:
+        eligible = eligibility_mask(
+            prices, filters_cfg, prices_daily=prices_daily, volume=volume
+        )
+
     # --- Signal ---
     vol_adjust = sig_cfg.get("vol_adjust", False)
     vol_method = sig_cfg.get("vol_method", "rolling")
@@ -52,6 +65,8 @@ def run_momentum_strategy(
             vol_window=vol_window,
             ewma_lambda=ewma_lambda,
             prices_daily=prices_daily,
+            eligible=eligible,
+            normalise=sig_cfg.get("normalise", "zscore"),
         )
     else:
         scores = momentum(
@@ -65,17 +80,14 @@ def run_momentum_strategy(
             prices_daily=prices_daily,
         )
 
-    # --- Eligibility filters ---
-    # Masking scores (rather than the selection) means an ineligible ticker is
-    # never entered, and also drops out of the leaders export and IC analytics,
+    # Mask the finished scores too. For the blended signal this is already
+    # implied by the pre-normalisation mask; for the single-lookback signal
+    # (no cross-sectional step) it is what actually excludes the ticker. Either
+    # way it keeps ineligible names out of the leaders export and IC analytics,
     # which should reflect the signal actually acted on. Holdings are not
     # force-sold — a name filtered mid-period is simply not re-selected at the
     # next rebalance.
-    filters_cfg = cfg.get("filters", {})
-    if filters_cfg:
-        eligible = eligibility_mask(
-            scores, filters_cfg, prices_daily=prices_daily, volume=volume
-        )
+    if eligible is not None:
         scores = scores.where(eligible)
 
     # --- Selection & weighting ---

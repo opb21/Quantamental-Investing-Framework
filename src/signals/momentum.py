@@ -74,6 +74,52 @@ def momentum(
 momentum_12_1 = momentum
 
 
+def _normalise_cross_section(raw: pd.DataFrame, method: str = "zscore") -> pd.DataFrame:
+    """
+    Put one signal component on a comparable cross-sectional scale.
+
+    Blending components only makes sense if each contributes on the same scale.
+    The choice of method decides how much a single extreme observation can
+    distort that scale.
+
+    ``"zscore"``
+        (raw - cross-sectional mean) / cross-sectional standard deviation.
+        Preserves the size of differences between stocks, but the standard
+        deviation is itself outlier-sensitive: one ticker with an extreme
+        return inflates the denominator and compresses every other stock
+        toward zero, which quietly reduces that component's influence on the
+        blend. Nominally equal blend weights then stop being equal in effect.
+
+    ``"rank"``
+        Cross-sectional percentile rank, centred to [-0.5, +0.5]. Bounded and
+        immune to outliers, so each component contributes the same scale on
+        every date and equal blend weights stay equal. The cost is that it
+        discards magnitude — a stock 200% ahead of the pack scores the same as
+        one 2% ahead.
+
+    NaN inputs stay NaN under both methods, so a filtered or data-poor ticker
+    is excluded rather than being ranked last.
+    """
+    if method == "rank":
+        # rank(pct=True) puts the largest value at 1.0; centring keeps the
+        # component symmetric around zero so weighted blending is unbiased.
+        return raw.rank(axis=1, pct=True, na_option="keep") - 0.5
+
+    if method != "zscore":
+        raise ValueError(f"normalise must be 'zscore' or 'rank', got {method!r}")
+
+    std_row = raw.std(axis=1)
+    z = raw.sub(raw.mean(axis=1), axis=0).div(std_row, axis=0)
+    # Where std == 0 but data exists (e.g. degenerate lookback == skip_recent
+    # producing a constant zero signal), treat as zero contribution rather
+    # than propagating NaN through the composite. Rows with no data yet
+    # (std is NaN because raw is all-NaN) are left as NaN.
+    degenerate = (std_row == 0) & raw.notna().any(axis=1)
+    if degenerate.any():
+        z.loc[degenerate] = 0.0
+    return z
+
+
 def blend_momentum(
     prices: pd.DataFrame,
     lookbacks: list,
@@ -84,16 +130,18 @@ def blend_momentum(
     vol_window: int | None = None,
     ewma_lambda: float = 0.97,
     prices_daily: pd.DataFrame | None = None,
+    eligible: pd.DataFrame | None = None,
+    normalise: str = "zscore",
 ) -> pd.DataFrame:
     """
     Composite momentum score from multiple lookback periods.
 
-    Each component is cross-sectionally z-scored before blending so that
-    different lookback periods (with different absolute scales) contribute
-    equally regardless of raw magnitude. blend_weights defaults to equal
-    weighting and will be normalised to sum to 1 if provided.
+    Each component is put on a comparable cross-sectional scale before
+    blending, so that lookback periods with different absolute magnitudes
+    contribute according to their blend weight rather than their raw size.
+    blend_weights defaults to equal weighting and is normalised to sum to 1.
 
-    No lookahead: z-scoring is cross-sectional (across tickers at a single
+    No lookahead: normalisation is cross-sectional (across tickers at a single
     date), not time-series, so no forward-looking information is introduced.
 
     Parameters
@@ -122,6 +170,15 @@ def blend_momentum(
     prices_daily : pd.DataFrame | None
         Daily price matrix for vol estimation. Passed through to each
         ``momentum()`` call unchanged.
+    eligible : pd.DataFrame | None
+        Boolean mask (dates × tickers), True where a ticker is investable.
+        Applied to each component **before** normalisation, so ineligible
+        names never enter the cross-sectional mean, standard deviation or
+        rank. Passing None normalises over the whole universe.
+    normalise : str
+        ``"zscore"`` (default, preserves magnitude but is outlier-sensitive)
+        or ``"rank"`` (bounded percentile rank, outlier-robust). See
+        ``_normalise_cross_section``.
     """
     if blend_weights is None:
         blend_weights = [1.0 / len(lookbacks)] * len(lookbacks)
@@ -141,16 +198,12 @@ def blend_momentum(
             ewma_lambda=ewma_lambda,
             prices_daily=prices_daily,
         )
-        # Cross-sectional z-score: normalise each date's scores across the universe
-        std_row = raw.std(axis=1)
-        z = raw.sub(raw.mean(axis=1), axis=0).div(std_row, axis=0)
-        # Where std == 0 but data exists (e.g. degenerate lookback == skip_recent
-        # producing a constant zero signal), treat as zero contribution rather
-        # than propagating NaN through the composite. Rows with no data yet
-        # (std is NaN because raw is all-NaN) are left as NaN.
-        degenerate = (std_row == 0) & raw.notna().any(axis=1)
-        if degenerate.any():
-            z.loc[degenerate] = 0.0
-        composite = w * z if composite is None else composite + w * z
+        # Restrict the cross-section to investable names BEFORE normalising.
+        # An ineligible ticker must not influence the mean, standard deviation
+        # or rank of the stocks actually being chosen between.
+        if eligible is not None:
+            raw = raw.where(eligible.reindex(index=raw.index, columns=raw.columns, fill_value=False))
+        composite_component = _normalise_cross_section(raw, method=normalise)
+        composite = w * composite_component if composite is None else composite + w * composite_component
 
     return composite

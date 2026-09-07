@@ -85,6 +85,85 @@ def test_blend_momentum_weights_normalised():
     pd.testing.assert_frame_equal(a, b)
 
 
+# ── normalisation & eligibility ─────────────────────────────────────────────
+
+def test_normalise_rank_is_bounded():
+    prices = _prices()
+    scores = blend_momentum(prices, lookbacks=[3, 6, 12], normalise="rank")
+    vals = scores.stack()
+    assert vals.between(-0.5, 0.5).all(), "centred percentile ranks must lie in [-0.5, 0.5]"
+
+
+def test_normalise_rank_rejects_bad_method():
+    import pytest
+    with pytest.raises(ValueError):
+        blend_momentum(_prices(), lookbacks=[6], normalise="nonsense")
+
+
+def test_normalise_rank_preserves_ordering():
+    """Rank normalisation must not change the within-date ordering of a single component."""
+    prices = _prices()
+    raw = momentum(prices, lookback_months=6, skip_recent_months=1)
+    ranked = blend_momentum(prices, lookbacks=[6], normalise="rank")
+    d = raw.dropna(how="all").index[-1]
+    pd.testing.assert_series_equal(
+        raw.loc[d].rank(), ranked.loc[d].rank(), check_names=False
+    )
+
+
+def test_zscore_is_distorted_by_outlier_but_rank_is_not():
+    """
+    The reason rank normalisation exists: one extreme ticker inflates the
+    z-score denominator and compresses everyone else, changing the blend's
+    effective weighting. Percentile ranks are immune.
+    """
+    prices = _prices(n_tickers=6)
+    d = prices.index[-1]
+
+    def spread(method, with_outlier):
+        p = prices.copy()
+        if with_outlier:
+            # A stale-quote style artefact: one ticker re-bases ~100x inside the
+            # component's lookback window, as HOME.L did in the live universe.
+            p.iloc[-6:, p.columns.get_loc("T0")] *= np.linspace(1, 100, 6)
+        s = blend_momentum(p, lookbacks=[6], normalise=method).loc[d]
+        return s.drop("T0").std()
+
+    z_clean, z_dirty = spread("zscore", False), spread("zscore", True)
+    r_clean, r_dirty = spread("rank", False), spread("rank", True)
+
+    assert z_dirty < z_clean * 0.25, (
+        f"outlier should heavily compress the other z-scores "
+        f"(clean {z_clean:.3f} -> dirty {z_dirty:.3f})"
+    )
+    # Ranks shift a little because the outlier takes the top slot, but the
+    # spread must not collapse the way the z-scores do.
+    assert r_dirty > r_clean * 0.6, (
+        f"rank spread should survive an outlier (clean {r_clean:.3f} -> dirty {r_dirty:.3f})"
+    )
+
+
+def test_eligible_mask_excludes_from_cross_section():
+    """An ineligible ticker must not affect the scores of eligible ones."""
+    prices = _prices(n_tickers=6)
+    eligible = pd.DataFrame(True, index=prices.index, columns=prices.columns)
+    eligible["T0"] = False
+
+    masked = blend_momentum(prices, lookbacks=[3, 6, 12], eligible=eligible)
+    # Same universe with the ineligible ticker physically removed
+    dropped = blend_momentum(prices.drop(columns=["T0"]), lookbacks=[3, 6, 12])
+
+    assert masked["T0"].isna().all(), "ineligible ticker should have no score"
+    pd.testing.assert_frame_equal(masked.drop(columns=["T0"]), dropped)
+
+
+def test_eligible_mask_none_uses_full_universe():
+    prices = _prices()
+    a = blend_momentum(prices, lookbacks=[6])
+    b = blend_momentum(prices, lookbacks=[6], eligible=None)
+    pd.testing.assert_frame_equal(a, b)
+
+
 # ── vol_adjust tests ────────────────────────────────────────────────────────
 
 def test_momentum_vol_adjust_differs_from_raw():

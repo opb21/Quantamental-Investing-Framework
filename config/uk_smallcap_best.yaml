@@ -42,6 +42,7 @@ signal:
   - 6
   - 12
   name: blend_momentum
+  normalise: rank            # "rank" (percentile, outlier-robust) | "zscore"
   skip_recent_months: 1
   vol_adjust: false
   vol_method: rolling
