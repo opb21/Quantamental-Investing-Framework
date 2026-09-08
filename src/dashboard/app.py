@@ -181,7 +181,7 @@ def _render_sidebar() -> tuple[str, str]:
     if not runs.empty and "run_dir" in runs.columns:
         dir_map = {
             _run_label(row): row.run_dir
-            for row in runs.itertuples()
+            for row in _runs_newest_first(runs).itertuples()
             if pd.notna(row.run_dir)
         }
         label_options = list(dir_map.keys())
@@ -1004,7 +1004,36 @@ def _run_label(row) -> str:
     # Prefix with strategy_name when it carries meaningful identity (e.g. sweep variant labels)
     sn = getattr(row, "strategy_name", None)
     prefix = f"{sn} · " if sn and str(sn) not in ("None", "nan", "") else ""
-    return f"{prefix}{row.run_name} ({', '.join(parts)})"
+
+    # The timestamp is not decoration. Run pickers key their {label: run_dir}
+    # maps on this string, so two runs of the same config would collide and
+    # silently resolve to whichever happened to be iterated last — selecting a
+    # run other than the one named. Re-running a config is the normal case, so
+    # the label has to carry something unique.
+    return f"{prefix}{row.run_name} ({', '.join(parts)}) · {_run_timestamp(row)}"
+
+
+def _run_timestamp(row) -> str:
+    """Readable run time from the run_id (format YYYYMMDD_HHMMSS)."""
+    rid = str(getattr(row, "run_id", "") or "")
+    try:
+        # Seconds matter: sweep variants are logged within the same minute, and
+        # minute precision would put them back into label collision.
+        return pd.to_datetime(rid, format="%Y%m%d_%H%M%S").strftime("%d %b %y %H:%M:%S")
+    except (ValueError, TypeError):
+        return rid or "unknown"
+
+
+def _runs_newest_first(runs: pd.DataFrame) -> pd.DataFrame:
+    """
+    Order runs most-recent-first for selection widgets.
+
+    list_runs() sorts by Sharpe so the comparison tables lead with the best
+    result, which is the wrong default when picking the run you just produced.
+    """
+    if runs.empty or "run_id" not in runs.columns:
+        return runs
+    return runs.sort_values("run_id", ascending=False)
 
 
 def _render_compare(db_path: str) -> None:
@@ -1485,7 +1514,7 @@ def _render_my_portfolio(db_path: str) -> None:
 
     dir_map = {
         _run_label(row): row.run_dir
-        for row in runs.itertuples()
+        for row in _runs_newest_first(runs).itertuples()
         if pd.notna(getattr(row, "run_dir", None))
     }
     if not dir_map:
@@ -1494,7 +1523,10 @@ def _render_my_portfolio(db_path: str) -> None:
 
     col_sel, col_thresh = st.columns([3, 1])
     with col_sel:
-        selected_label = st.selectbox("Compare against model run", list(dir_map.keys()), key="t212_model_run")
+        selected_label = st.selectbox(
+            "Compare against model run", list(dir_map.keys()), key="t212_model_run",
+            help="Most recent run first.",
+        )
     with col_thresh:
         threshold_pct = st.slider("Rebalancing threshold", 0.5, 5.0, 2.0, step=0.5, key="t212_threshold") / 100
 
@@ -2320,4 +2352,9 @@ def main() -> None:
         _render_signal(data)
 
 
-main()
+# Streamlit executes this script with __name__ == "__main__", so the app still
+# starts normally under `streamlit run`. The guard keeps the module importable
+# (for tests) without launching the dashboard and its network calls as a side
+# effect of the import.
+if __name__ == "__main__":
+    main()
