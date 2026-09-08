@@ -26,6 +26,7 @@ from src.analytics.rankings import (
     cohort_rank_table,
     rank_change,
     rebalance_dates,
+    top_n_at,
 )
 from src.dashboard.loader import (
     fetch_ticker_info,
@@ -730,20 +731,26 @@ def _render_rank_migration(
         return
 
     # Cohort options, newest model portfolio first, then any caller-supplied
-    # cohorts, then progressively older portfolios.
-    options: dict[str, list[str]] = {}
+    # cohorts, then progressively older portfolios. Model cohorts keep their
+    # rebalance date so the list can be widened past the portfolio itself;
+    # caller-supplied cohorts are a fixed set of tickers and are not widened.
+    options: dict[str, dict] = {}
     for i, d in enumerate(reversed(list(r_dates))):
         if i == 0:
             label = f"Model portfolio — current ({d:%d %b %Y})"
         else:
             label = f"Model portfolio — {i} rebalance{'s' if i > 1 else ''} ago ({d:%d %b %Y})"
-        options[label] = cohort_at(weights, d)
+        options[label] = {"kind": "model", "date": d}
     if extra_cohorts:
         # Caller-supplied cohorts lead: in My Portfolio the actual book is the
         # thing being asked about.
-        options = {**{k: v for k, v in extra_cohorts.items() if v}, **options}
+        fixed = {
+            k: {"kind": "fixed", "tickers": v}
+            for k, v in extra_cohorts.items() if v
+        }
+        options = {**fixed, **options}
 
-    c1, c2, c3 = st.columns([3, 1, 1])
+    c1, c2, c3, c4 = st.columns([3, 1, 1, 1])
     with c1:
         selected = st.selectbox("Cohort", list(options.keys()), key=f"{key_prefix}_cohort")
     with c2:
@@ -757,10 +764,29 @@ def _render_rank_migration(
         show_scores = st.toggle("Scores", value=False, key=f"{key_prefix}_scores",
                                 help="Show raw signal scores instead of ranks.")
 
-    cohort = options[selected]
-    if not cohort:
+    opt = options[selected]
+    held: list[str] = (
+        cohort_at(weights, opt["date"]) if opt["kind"] == "model" else opt["tickers"]
+    )
+    if not held:
         st.info("That cohort holds no positions.")
         return
+
+    if opt["kind"] == "model":
+        # Widen past the portfolio to show the names ranked just outside it.
+        n_universe = int(scores.notna().sum(axis=1).max())
+        with c4:
+            n_rows = st.number_input(
+                "Rows", min_value=len(held), max_value=max(n_universe, len(held)),
+                value=len(held), step=5, key=f"{key_prefix}_rows",
+                help="Extend past the portfolio to see the next names down the ranking.",
+            )
+        cohort = top_n_at(scores, opt["date"], int(n_rows))
+        # Anything held but no longer scoring (filtered out) would drop off the
+        # top-N list, so add it back rather than hiding it.
+        cohort += [t for t in held if t not in cohort]
+    else:
+        cohort = held
 
     periods = list(r_dates[-n_periods:])
     ranks = cohort_rank_table(scores, cohort, periods, values="rank")
@@ -783,9 +809,13 @@ def _render_rank_migration(
             return "no data"
         return "filtered" if pd.isna(latest.get(t)) else ""
 
+    held_set = set(held)
     disp = table.copy()
     disp.columns = [d.strftime("%d %b %y") for d in table.columns]
     disp.insert(0, "Ticker", disp.index)
+    # With the list widened past the portfolio, the held names have to stay
+    # identifiable — otherwise a near-miss reads the same as a holding.
+    disp.insert(1, "Held", ["●" if t in held_set else "" for t in table.index])
     disp["Δ prior"] = delta.values
     disp["Status"] = [_status(t) for t in table.index]
 
@@ -812,6 +842,8 @@ def _render_rank_migration(
     st.dataframe(styled, hide_index=True, use_container_width=True)
     st.caption(
         "Rank 1 = strongest signal, across the eligible universe. "
+        "● marks names actually held by the selected cohort — raise **Rows** to see "
+        "the next names down the ranking alongside them. "
         "“—” means no score at that date: *filtered* (liquidity or under-offer screen) "
         "or too little history. Δ compares the last two columns; positive = moved up."
     )

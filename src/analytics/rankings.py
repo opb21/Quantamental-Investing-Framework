@@ -62,6 +62,26 @@ def cohort_at(weights: pd.DataFrame, date) -> list[str]:
     return sorted(row[row > 0].index.tolist())
 
 
+def top_n_at(scores: pd.DataFrame, date, n: int) -> list[str]:
+    """
+    The `n` highest-scoring tickers on `date`, best first.
+
+    Lets a cohort be widened past the portfolio itself, so the names ranked
+    just outside it — the ones a small signal move would pull in — can be read
+    alongside the holdings.
+
+    Falls back to the most recent prior date when `date` is not in the index,
+    matching cohort_at(). Tickers with no score are excluded rather than
+    ranked last.
+    """
+    date = pd.Timestamp(date)
+    pos = scores.index.get_indexer([date], method="ffill")[0]
+    if pos == -1:
+        return []
+    row = scores.iloc[pos].dropna()
+    return row.sort_values(ascending=False).head(max(int(n), 0)).index.tolist()
+
+
 def cohort_rank_table(
     scores: pd.DataFrame,
     cohort: list[str],

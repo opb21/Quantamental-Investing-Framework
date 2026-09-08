@@ -4,6 +4,7 @@ import pytest
 
 from src.analytics.rankings import (
     rank_history, rebalance_dates, cohort_at, cohort_rank_table, rank_change,
+    top_n_at,
 )
 
 
@@ -87,6 +88,45 @@ def test_cohort_at_falls_back_to_prior_date():
 
 def test_cohort_at_before_history_returns_empty():
     assert cohort_at(_weights(), "2020-01-01") == []
+
+
+# ── top_n_at ───────────────────────────────────────────────────────────────
+
+def test_top_n_at_returns_best_first():
+    scores = _scores()
+    assert top_n_at(scores, "2024-01-31", 3) == ["A", "B", "C"]
+    assert top_n_at(scores, "2024-02-29", 3) == ["C", "B", "A"]
+
+
+def test_top_n_at_truncates():
+    assert top_n_at(_scores(), "2024-01-31", 2) == ["A", "B"]
+
+
+def test_top_n_at_excludes_unscored():
+    scores = _scores()
+    # C has no score on the final date, so it must not appear at all
+    assert top_n_at(scores, scores.index[-1], 5) == ["A", "B"]
+
+
+def test_top_n_at_beyond_universe_returns_all_available():
+    assert len(top_n_at(_scores(), "2024-01-31", 500)) == 3
+
+
+def test_top_n_at_falls_back_to_prior_date():
+    scores = _scores()
+    assert top_n_at(scores, "2024-02-15", 3) == top_n_at(scores, "2024-01-31", 3)
+
+
+def test_top_n_at_before_history_returns_empty():
+    assert top_n_at(_scores(), "2020-01-01", 5) == []
+
+
+def test_top_n_at_superset_of_portfolio():
+    """Widening must preserve the top names, not reshuffle them."""
+    scores = _scores()
+    narrow = top_n_at(scores, "2024-01-31", 2)
+    wide = top_n_at(scores, "2024-01-31", 3)
+    assert wide[: len(narrow)] == narrow
 
 
 # ── cohort_rank_table ──────────────────────────────────────────────────────
