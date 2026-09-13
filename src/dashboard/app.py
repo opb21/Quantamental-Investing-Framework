@@ -2128,6 +2128,216 @@ def _render_backtest_reality_check(
     )
 
 
+_DECISIONS_PATH = Path(__file__).resolve().parents[2] / "data" / "decisions.csv"
+
+
+def _render_decisions(db_path: str) -> None:
+    """
+    Record and evaluate discretionary departures from the model portfolio.
+
+    The model is the benchmark: each row says "I bought X instead of Y", which
+    makes the counterfactual explicit and the contribution attributable.
+
+    The whole ledger is editable. The value of writing a rationale before the
+    outcome is known rests on the author, not on the tool preventing edits;
+    `recorded_on` is stamped once as metadata, and git history shows any later
+    change to the file.
+    """
+    from src.analytics.discretion import (
+        REASON_CODES, attribution_by_reason, decision_attribution,
+        empty_decisions, load_decisions, save_decisions, validate_decisions,
+    )
+
+    st.caption(
+        "Track the calls you make against the model, and what they cost or earned. "
+        "Each row is a swap: what you bought, and the model name it displaced."
+    )
+
+    runs = list_runs(db_path)
+    if runs.empty or "run_dir" not in runs.columns:
+        st.info("No model runs in database. Run a strategy first.")
+        return
+
+    dir_map = {
+        _run_label(row): (row.run_dir, row.run_id)
+        for row in _runs_newest_first(runs).itertuples()
+        if pd.notna(getattr(row, "run_dir", None))
+    }
+    if not dir_map:
+        st.info("No runs with saved artifacts found.")
+        return
+
+    selected_label = st.selectbox(
+        "Model run this decision set is measured against",
+        list(dir_map.keys()), key="dec_run",
+        help="Pins the counterfactual. Most recent run first.",
+    )
+    run_dir, run_id = dir_map[selected_label]
+
+    try:
+        model = load_run_data(run_dir)
+    except FileNotFoundError:
+        st.error("Run artifacts not found for the selected model.")
+        return
+
+    weights, scores = model.get("weights"), model.get("scores")
+    if weights is None or weights.empty:
+        st.warning("Selected run has no weights.")
+        return
+
+    r_dates = rebalance_dates(weights)
+    if len(r_dates) == 0:
+        st.warning("Selected run has no rebalances.")
+        return
+    current_rebalance = pd.Timestamp(r_dates[-1])
+    held = cohort_at(weights, current_rebalance)
+    default_weight = (1.0 / len(held)) if held else 0.10
+
+    universe = sorted(scores.columns.tolist()) if scores is not None else sorted(weights.columns.tolist())
+
+    ledger = load_decisions(_DECISIONS_PATH)
+
+    # ── Editor ─────────────────────────────────────────────────────────────
+    st.subheader("Decision ledger")
+
+    st.caption(
+        f"New rows default to the **{current_rebalance:%d %b %Y}** rebalance · "
+        f"model holds {len(held)} names · default weight {default_weight:.1%}"
+    )
+
+    edited = st.data_editor(
+        ledger if not ledger.empty else empty_decisions(),
+        num_rows="dynamic",
+        hide_index=True,
+        use_container_width=True,
+        key="dec_editor",
+        column_config={
+            "rebalance_date": st.column_config.TextColumn(
+                "Rebalance", default=str(current_rebalance.date()), width="small"
+            ),
+            "run_id": st.column_config.TextColumn("Run", default=run_id, width="small"),
+            "in_ticker": st.column_config.SelectboxColumn(
+                "Bought", options=universe, width="small",
+                help="The name you added. Leave blank if you only dropped one.",
+            ),
+            "out_ticker": st.column_config.SelectboxColumn(
+                "Instead of", options=universe, width="small",
+                help="The model name it displaced. Leave blank if funded from cash.",
+            ),
+            "model_rank_in": st.column_config.NumberColumn("Rank in", width="small"),
+            "model_rank_out": st.column_config.NumberColumn("Rank out", width="small"),
+            "reason_code": st.column_config.SelectboxColumn(
+                "Reason", options=REASON_CODES, width="small"
+            ),
+            "rationale": st.column_config.TextColumn("Rationale", width="large", required=True),
+            "notion_url": st.column_config.LinkColumn("Notion", width="small"),
+            "weight": st.column_config.TextColumn("Weight", width="small",
+                                                  help=f"Blank = {default_weight:.1%}"),
+            "recorded_on": st.column_config.TextColumn("Recorded", width="small"),
+            "closed_on": st.column_config.TextColumn("Closed", width="small"),
+        },
+    )
+
+    errors = validate_decisions(edited, universe=universe)
+    if errors:
+        st.error("Fix these before saving:\n\n" + "\n".join(f"- {e}" for e in errors))
+
+    if st.button("Save ledger", type="primary", disabled=bool(errors), key="dec_save"):
+        to_save = edited.copy()
+        today = pd.Timestamp.today().strftime("%Y-%m-%d")
+        # Stamped once on first save and left alone thereafter, so it records
+        # when a decision was first written rather than when it was last edited.
+        to_save["recorded_on"] = [
+            r if str(r).strip() else today for r in to_save.get("recorded_on", "")
+        ]
+        save_decisions(to_save, _DECISIONS_PATH)
+        st.success(f"Saved {len(to_save)} decision(s) to data/decisions.csv — commit it to timestamp the record.")
+        st.cache_data.clear()
+
+    # ── Evaluation ─────────────────────────────────────────────────────────
+    st.divider()
+    st.subheader("Did the calls work?")
+
+    full = load_decisions(_DECISIONS_PATH)
+    if full.empty:
+        st.info("No decisions recorded yet. Add a row above to start tracking.")
+        return
+
+    tickers = sorted({
+        t for col in ("in_ticker", "out_ticker")
+        for t in full[col].astype(str).str.strip().tolist() if t
+    })
+    if not tickers:
+        st.info("No tickers recorded yet.")
+        return
+
+    earliest = pd.to_datetime(full["rebalance_date"], errors="coerce").min()
+    if pd.isna(earliest):
+        st.warning("No valid rebalance dates in the ledger.")
+        return
+
+    prices = _cached_prices_since(tuple(tickers), earliest.strftime("%Y-%m-%d"))
+    if prices.empty:
+        st.warning("Could not fetch prices for the recorded tickers.")
+        return
+
+    att = decision_attribution(full, prices, default_weight=default_weight)
+    if att.empty:
+        st.info("Nothing to evaluate yet.")
+        return
+
+    scored = att.dropna(subset=["contribution"])
+    total = float(scored["contribution"].sum()) if not scored.empty else 0.0
+    hit = float((scored["contribution"] > 0).mean()) if not scored.empty else float("nan")
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Decisions", str(len(att)))
+    m2.metric("Net contribution", f"{total:+.2%}")
+    m3.metric("Hit rate", "—" if pd.isna(hit) else f"{hit:.0%}")
+    m4.metric("Unpriced", str(int(att["contribution"].isna().sum())))
+
+    show = att.copy()
+    show["return_in"] = show["return_in"].astype(float)
+    show["return_out"] = show["return_out"].astype(float)
+
+    def _colour(col):
+        return [
+            "" if pd.isna(v) or v == 0
+            else ("background-color: #d4edda" if v > 0 else "background-color: #f8d7da")
+            for v in col
+        ]
+
+    st.dataframe(
+        show.style
+        .apply(_colour, subset=["contribution"])
+        .format({
+            "return_in": "{:+.1%}", "return_out": "{:+.1%}",
+            "weight": "{:.1%}", "contribution": "{:+.2%}",
+        }, na_rep="—"),
+        hide_index=True, use_container_width=True,
+    )
+    st.caption(
+        "Contribution = weight × (return of what you bought − return of what you displaced), "
+        "in portfolio percentage points. A blank side is treated as cash (zero return); "
+        "“—” means a price was unavailable and the decision is excluded from the totals."
+    )
+
+    by_reason = attribution_by_reason(att)
+    if not by_reason.empty:
+        st.subheader("By reason code")
+        st.dataframe(
+            by_reason.style.format({"hit_rate": "{:.0%}", "total_contribution": "{:+.2%}"}),
+            hide_index=True, use_container_width=True,
+        )
+
+    st.warning(
+        "**Read these numbers with care.** At a handful of decisions a quarter, against "
+        "single-stock dispersion of tens of percent, this cannot distinguish skill from luck "
+        "for years. Its near-term value is the discipline of writing the reason down before "
+        "the outcome, and spotting systematic bias — not the running total."
+    )
+
+
 @st.cache_data(ttl=3600)
 def _cached_prices_since(tickers: tuple[str, ...], start_date: str) -> pd.DataFrame:
     """Cached daily price download from start_date to today. Refreshes hourly."""
@@ -2340,8 +2550,9 @@ def main() -> None:
 
     db_path, run_dir = _render_sidebar()
 
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(
-        ["Strategy Comparison", "Overview", "Risk", "Portfolio", "Attribution", "Signal", "My Portfolio", "Overlay Evaluation"]
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(
+        ["Strategy Comparison", "Overview", "Risk", "Portfolio", "Attribution", "Signal",
+         "My Portfolio", "Qualitative Decisions", "Overlay Evaluation"]
     )
 
     with tab1:
@@ -2351,6 +2562,9 @@ def main() -> None:
         _render_my_portfolio(db_path)
 
     with tab8:
+        _render_decisions(db_path)
+
+    with tab9:
         _render_overlay_eval(db_path)
 
     if not run_dir:
