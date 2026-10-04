@@ -101,7 +101,9 @@ def load_prices_for_config(
             f"Failed: {', '.join(sorted(failed))}"
         )
 
-    prices = resample_prices(prices_daily, frequency=freq)
+    prices = resample_prices(
+        prices_daily, frequency=freq, sample_day=cfg["pricing"].get("sample_day")
+    )
     prices = clip_extreme_returns(prices)
 
     # Volume is only fetched when a filter needs it — it costs a second download.

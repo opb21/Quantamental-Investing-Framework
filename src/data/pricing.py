@@ -122,12 +122,63 @@ def drop_incomplete_period(resampled, last_observation):
     return resampled
 
 
-def resample_prices(prices: pd.DataFrame, frequency: str = "M") -> pd.DataFrame:
+def sample_on_day(prices: pd.DataFrame, day_of_month: int) -> pd.DataFrame:
+    """
+    Sample prices once a month on (or just before) a given calendar day.
+
+    Month-end sampling is a convention, not a feature of the data. Choosing a
+    different day in the month produces a different — equally arbitrary —
+    signal grid, and comparing across those grids is how rebalance timing luck
+    is measured. It also lets a specification match when trades are actually
+    placed, rather than assuming same-day execution on the month's last
+    session.
+
+    The last available price at or before the target day is used, so weekends
+    and holidays resolve backwards to a real session. A month whose target day
+    has not yet arrived is omitted, which is the same guarantee
+    drop_incomplete_period() gives for month-end sampling.
+    """
+    if len(prices) == 0:
+        return prices
+
+    day = int(day_of_month)
+    first, last = prices.index[0], prices.index[-1]
+
+    targets = []
+    for period in pd.period_range(first, last, freq="M"):
+        month_start = period.to_timestamp()
+        # Clamp to the month's length so day=31 works in February.
+        target = month_start + pd.Timedelta(days=min(day, period.days_in_month) - 1)
+        if target < first or target > last:
+            continue
+        targets.append(target)
+
+    if not targets:
+        return prices.iloc[0:0]
+
+    index = pd.DatetimeIndex(targets)
+    return prices.reindex(prices.index.union(index)).ffill().reindex(index)
+
+
+def resample_prices(
+    prices: pd.DataFrame,
+    frequency: str = "M",
+    sample_day: int | None = None,
+) -> pd.DataFrame:
     """
     Resample to period end (e.g., month-end) using last available price.
 
     An in-progress trailing period is dropped — see drop_incomplete_period().
+
+    Parameters
+    ----------
+    sample_day : int, optional
+        Sample on this calendar day of each month instead of at period end.
+        Only meaningful for monthly frequency; see sample_on_day().
     """
+    if sample_day is not None:
+        return sample_on_day(prices, sample_day)
+
     freq = FREQ_MAP.get(frequency, frequency)
     resampled = prices.resample(freq).last()
     last_obs = prices.index[-1] if len(prices) else None

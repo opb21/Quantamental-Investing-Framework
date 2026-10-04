@@ -180,13 +180,50 @@ def apply_sector_cap(
     return result
 
 
+def _rebalance_positions(
+    index: pd.DatetimeIndex,
+    rebalance: str = "Q",
+    offset_months: int = 0,
+) -> list[int]:
+    """
+    Integer positions of ``index`` that fall at the end of a rebalance period.
+
+    Resampling returns period-*end* labels (a quarterly resample yields
+    month-end dates), which only coincide with the signal grid when that grid
+    is itself month-end. A signal sampled mid-month would find none of those
+    labels in its index, so reindexing onto them yields all-NaN. Selecting
+    positions instead keeps this correct for any sampling grid.
+
+    ``offset_months`` shifts the schedule, which is how staggered tranches
+    rebalance a fixed number of months away from the standard period end. Only
+    the labels are shifted; the row values are untouched, so no lookahead is
+    introduced.
+    """
+    freq = _FREQ_MAP.get(rebalance, rebalance)
+    shifted = index - pd.DateOffset(months=offset_months) if offset_months else index
+    positions = pd.Series(range(len(index)), index=shifted)
+
+    last_in_period = positions.resample(freq).last().dropna()
+    if last_in_period.empty:
+        return []
+
+    # Drop a trailing period that has not finished. Its final row is only the
+    # latest signal so far, not the period's last word, and rebalancing on it
+    # would fire mid-period — the same error drop_incomplete_period() guards
+    # against for prices.
+    horizon = shifted.max()
+    complete = last_in_period[last_in_period.index <= horizon]
+    return sorted(complete.astype(int).tolist())
+
+
 def rebalance_weights(weights: pd.DataFrame, rebalance: str = "Q") -> pd.DataFrame:
     """Hold weights constant between rebalance dates (quarterly by default)."""
-    freq = _FREQ_MAP.get(rebalance, rebalance)
-    # Keep only the last weight observation in each rebalance period,
-    # then forward-fill across the full monthly index.
-    quarterly = weights.resample(freq).last()
-    return quarterly.reindex(weights.index).ffill()
+    # Keep only the last weight observation in each rebalance period, then
+    # forward-fill across the full signal index.
+    positions = _rebalance_positions(weights.index, rebalance)
+    if not positions:
+        return weights
+    return weights.iloc[positions].reindex(weights.index).ffill()
 
 
 def staggered_rebalance_weights(
@@ -215,23 +252,17 @@ def staggered_rebalance_weights(
     if n_tranches == 1:
         return rebalance_weights(weights, rebalance=rebalance)
 
-    freq = _FREQ_MAP.get(rebalance, rebalance)
     tranche_list = []
 
     for offset in range(n_tranches):
-        # Relabel the index back by `offset` months so that the date at
-        # Q-end+offset aligns with a standard Q-end for the resampler.
-        # The row VALUES are unchanged — no lookahead.
-        w_temp = weights.copy()
-        w_temp.index = weights.index - pd.DateOffset(months=offset)
-
-        # Snap at standard Q-ends of the shifted index
-        w_rebal = w_temp.resample(freq).last()
-
-        # Shift snapped dates back to the original calendar
-        w_rebal.index = w_rebal.index + pd.DateOffset(months=offset)
-
-        tranche = w_rebal.reindex(weights.index).ffill()
+        # Each tranche rebalances `offset` months away from the standard
+        # period end. Positions are resolved on the shifted schedule but read
+        # from the original rows, so no lookahead is introduced.
+        positions = _rebalance_positions(weights.index, rebalance, offset_months=offset)
+        if not positions:
+            tranche_list.append(weights)
+            continue
+        tranche = weights.iloc[positions].reindex(weights.index).ffill()
         tranche_list.append(tranche)
 
     blended = sum(tranche_list) / n_tranches
