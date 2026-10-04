@@ -3,14 +3,14 @@ import pandas as pd
 import pytest
 
 from src.analytics.discretion import (
-    DECISION_COLUMNS, REASON_CODES, empty_decisions, load_decisions,
-    save_decisions, validate_decisions, decision_attribution,
-    attribution_by_reason,
+    DECISION_COLUMNS, REASON_CODES, SIDES, empty_decisions, load_decisions,
+    save_decisions, validate_decisions, decision_attribution, group_summary,
+    book_divergence, attribution_by_reason,
 )
 
 
 def _prices() -> pd.DataFrame:
-    """A doubles, B halves, C flat, over the window."""
+    """A doubles, B halves, C flat, D up 20%, E down 20%."""
     idx = pd.bdate_range("2026-01-01", periods=60)
     n = len(idx)
     return pd.DataFrame(
@@ -18,6 +18,8 @@ def _prices() -> pd.DataFrame:
             "A.L": np.linspace(100, 200, n),
             "B.L": np.linspace(100, 50, n),
             "C.L": np.full(n, 100.0),
+            "D.L": np.linspace(100, 120, n),
+            "E.L": np.linspace(100, 80, n),
         },
         index=idx,
     )
@@ -27,13 +29,22 @@ def _row(**kw) -> dict:
     base = {c: "" for c in DECISION_COLUMNS}
     base.update({
         "rebalance_date": "2026-01-01",
-        "in_ticker": "A.L",
-        "out_ticker": "B.L",
+        "group_id": "g1",
+        "side": "include",
+        "ticker": "A.L",
         "reason_code": "conviction",
-        "rationale": "prefer A",
+        "rationale": "because",
     })
     base.update(kw)
     return base
+
+
+def _pair() -> pd.DataFrame:
+    """One-for-one swap: hold A (doubles) instead of B (halves)."""
+    return pd.DataFrame([
+        _row(side="include", ticker="A.L"),
+        _row(side="exclude", ticker="B.L"),
+    ])
 
 
 # ── ledger IO ──────────────────────────────────────────────────────────────
@@ -49,27 +60,32 @@ def test_load_missing_file_returns_empty_ledger(tmp_path):
 
 def test_save_then_load_roundtrip(tmp_path):
     p = tmp_path / "decisions.csv"
-    original = pd.DataFrame([_row(), _row(in_ticker="C.L", out_ticker="")])
-    save_decisions(original, p)
+    save_decisions(_pair(), p)
     loaded = load_decisions(p)
     assert len(loaded) == 2
-    assert loaded.iloc[0]["in_ticker"] == "A.L"
-    assert loaded.iloc[1]["out_ticker"] == ""
+    assert set(loaded["ticker"]) == {"A.L", "B.L"}
+    assert set(loaded["side"]) == {"include", "exclude"}
 
 
-def test_load_adds_missing_columns(tmp_path):
-    """A ledger written by an older version must still load."""
+def test_load_migrates_old_pairwise_schema(tmp_path):
+    """A ledger in the superseded in_ticker/out_ticker layout still loads."""
     p = tmp_path / "old.csv"
-    pd.DataFrame([{"rebalance_date": "2026-01-01", "in_ticker": "A.L"}]).to_csv(p, index=False)
+    pd.DataFrame([{
+        "rebalance_date": "2026-01-01", "in_ticker": "A.L", "out_ticker": "B.L",
+        "reason_code": "conviction", "rationale": "legacy row",
+    }]).to_csv(p, index=False)
+
     loaded = load_decisions(p)
     assert list(loaded.columns) == DECISION_COLUMNS
-    assert loaded.iloc[0]["rationale"] == ""
+    assert len(loaded) == 2, "the swap should expand into one row per ticker"
+    assert loaded["group_id"].nunique() == 1, "both sides must share a group"
+    assert set(loaded["side"]) == {"include", "exclude"}
 
 
 # ── validation ─────────────────────────────────────────────────────────────
 
 def test_valid_ledger_has_no_errors():
-    assert validate_decisions(pd.DataFrame([_row()]), universe=["A.L", "B.L"]) == []
+    assert validate_decisions(_pair(), universe=["A.L", "B.L"]) == []
 
 
 def test_empty_ledger_is_valid():
@@ -81,18 +97,23 @@ def test_missing_rationale_is_an_error():
     assert any("rationale" in e for e in errs)
 
 
-def test_both_tickers_blank_is_an_error():
-    errs = validate_decisions(pd.DataFrame([_row(in_ticker="", out_ticker="")]))
-    assert any("in_ticker" in e for e in errs)
+def test_missing_ticker_is_an_error():
+    errs = validate_decisions(pd.DataFrame([_row(ticker="")]))
+    assert any("ticker is required" in e for e in errs)
 
 
-def test_same_ticker_both_sides_is_an_error():
-    errs = validate_decisions(pd.DataFrame([_row(in_ticker="A.L", out_ticker="A.L")]))
-    assert any("both" in e for e in errs)
+def test_bad_side_is_an_error():
+    errs = validate_decisions(pd.DataFrame([_row(side="maybe")]))
+    assert any("side must be" in e for e in errs)
+
+
+def test_all_sides_accepted():
+    rows = [_row(side=s, ticker=f"T{i}.L") for i, s in enumerate(SIDES)]
+    assert validate_decisions(pd.DataFrame(rows)) == []
 
 
 def test_unknown_ticker_is_an_error():
-    errs = validate_decisions(pd.DataFrame([_row(in_ticker="ZZZ.L")]), universe=["A.L", "B.L"])
+    errs = validate_decisions(pd.DataFrame([_row(ticker="ZZZ.L")]), universe=["A.L"])
     assert any("ZZZ.L" in e for e in errs)
 
 
@@ -102,13 +123,30 @@ def test_bad_reason_code_is_an_error():
 
 
 def test_all_reason_codes_accepted():
-    rows = [_row(reason_code=rc, in_ticker=f"T{i}.L") for i, rc in enumerate(REASON_CODES)]
+    rows = [_row(reason_code=rc, ticker=f"T{i}.L") for i, rc in enumerate(REASON_CODES)]
     assert validate_decisions(pd.DataFrame(rows)) == []
 
 
-def test_duplicate_rows_flagged():
+def test_duplicate_ticker_in_group_flagged():
     errs = validate_decisions(pd.DataFrame([_row(), _row()]))
-    assert any("duplicates" in e for e in errs)
+    assert any("twice" in e for e in errs)
+
+
+def test_ticker_on_both_sides_of_group_flagged():
+    rows = pd.DataFrame([
+        _row(side="include", ticker="A.L"),
+        _row(side="exclude", ticker="A.L"),
+    ])
+    errs = validate_decisions(rows)
+    assert any("both an include and an exclude" in e for e in errs)
+
+
+def test_same_ticker_in_different_groups_is_fine():
+    rows = pd.DataFrame([
+        _row(group_id="g1", side="include", ticker="A.L"),
+        _row(group_id="g2", side="exclude", ticker="A.L"),
+    ])
+    assert validate_decisions(rows) == []
 
 
 def test_bad_date_is_an_error():
@@ -116,114 +154,267 @@ def test_bad_date_is_an_error():
     assert any("valid date" in e for e in errs)
 
 
-# ── attribution ────────────────────────────────────────────────────────────
+# ── pairwise behaviour is preserved ────────────────────────────────────────
 
-def test_swap_contribution_is_weight_times_return_difference():
-    prices = _prices()
-    att = decision_attribution(pd.DataFrame([_row()]), prices, default_weight=0.10)
-    r = att.iloc[0]
+def test_pair_nets_to_weight_times_return_difference():
+    att = decision_attribution(_pair(), _prices(), default_weight=0.10)
+    summary = group_summary(att)
     # A doubles (+100%), B halves (-50%) -> 0.10 * (1.0 - (-0.5)) = 0.15
-    assert r["return_in"] == pytest.approx(1.0, abs=1e-6)
-    assert r["return_out"] == pytest.approx(-0.5, abs=1e-6)
-    assert r["contribution"] == pytest.approx(0.15, abs=1e-6)
+    assert summary.iloc[0]["net_contribution"] == pytest.approx(0.15, abs=1e-6)
 
 
-def test_bad_swap_is_negative():
-    prices = _prices()
-    att = decision_attribution(pd.DataFrame([_row(in_ticker="B.L", out_ticker="A.L")]), prices)
-    assert att.iloc[0]["contribution"] < 0
+def test_pair_per_ticker_contributions_sum_to_group_total():
+    att = decision_attribution(_pair(), _prices(), default_weight=0.10)
+    total = group_summary(att).iloc[0]["net_contribution"]
+    assert att["contribution"].sum() == pytest.approx(total, abs=1e-6)
 
 
-def test_addition_from_cash_measured_against_zero():
-    prices = _prices()
-    att = decision_attribution(pd.DataFrame([_row(in_ticker="A.L", out_ticker="")]), prices, default_weight=0.10)
-    assert att.iloc[0]["contribution"] == pytest.approx(0.10, abs=1e-6)
+def test_bad_pair_is_negative():
+    rows = pd.DataFrame([
+        _row(side="include", ticker="B.L"),
+        _row(side="exclude", ticker="A.L"),
+    ])
+    assert group_summary(decision_attribution(rows, _prices())).iloc[0]["net_contribution"] < 0
 
 
-def test_removal_to_cash_measured_against_zero():
-    prices = _prices()
-    att = decision_attribution(pd.DataFrame([_row(in_ticker="", out_ticker="A.L")]), prices, default_weight=0.10)
+# ── group behaviour ────────────────────────────────────────────────────────
+
+def _group_3v3() -> pd.DataFrame:
+    """Keep A (+100%), D (+20%), C (flat) against B (-50%), E (-20%), C-like."""
+    return pd.DataFrame([
+        _row(side="include", ticker="A.L", reason_code="macro"),
+        _row(side="include", ticker="D.L", reason_code="fundamentals"),
+        _row(side="include", ticker="C.L", reason_code="turnover"),
+        _row(side="exclude", ticker="B.L", reason_code="governance"),
+        _row(side="exclude", ticker="E.L", reason_code="valuation"),
+        _row(side="exclude", ticker="C.L", reason_code="concentration"),
+    ])
+
+
+def test_group_net_is_basket_difference():
+    rows = _group_3v3()
+    # C appears on both sides of one group, which validation rejects; use a
+    # clean 3v2 variant for the arithmetic check instead.
+    rows = rows[rows["ticker"] != "C.L"]
+    att = decision_attribution(rows, _prices(), default_weight=0.10)
+    s = group_summary(att).iloc[0]
+    # includes A (+1.0) and D (+0.2); excludes B (-0.5) and E (-0.2)
+    assert s["net_contribution"] == pytest.approx(0.10 * (1.2 - (-0.7)), abs=1e-6)
+    assert s["n_include"] == 2 and s["n_exclude"] == 2
+    assert bool(s["balanced"])
+
+
+def test_balanced_group_contributions_sum_to_net():
+    rows = pd.DataFrame([
+        _row(side="include", ticker="A.L"),
+        _row(side="include", ticker="D.L"),
+        _row(side="exclude", ticker="B.L"),
+        _row(side="exclude", ticker="E.L"),
+    ])
+    att = decision_attribution(rows, _prices(), default_weight=0.10)
+    net = group_summary(att).iloc[0]["net_contribution"]
+    assert att["contribution"].sum() == pytest.approx(net, abs=1e-6)
+
+
+def test_include_beating_group_average_is_positive():
+    rows = pd.DataFrame([
+        _row(side="include", ticker="A.L"),   # +100%, best in group
+        _row(side="exclude", ticker="B.L"),
+    ])
+    att = decision_attribution(rows, _prices())
+    assert att.set_index("ticker").loc["A.L", "contribution"] > 0
+
+
+def test_exclude_that_outperformed_is_negative():
+    """Skipping a name that went on to beat the group should score badly."""
+    rows = pd.DataFrame([
+        _row(side="include", ticker="E.L"),   # -20%
+        _row(side="exclude", ticker="A.L"),   # +100%, should have been held
+    ])
+    att = decision_attribution(rows, _prices())
+    assert att.set_index("ticker").loc["A.L", "contribution"] < 0
+
+
+def test_unbalanced_group_is_flagged():
+    rows = pd.DataFrame([
+        _row(side="include", ticker="A.L"),
+        _row(side="include", ticker="D.L"),
+        _row(side="exclude", ticker="B.L"),
+    ])
+    s = group_summary(decision_attribution(rows, _prices())).iloc[0]
+    assert not bool(s["balanced"])
+    assert s["n_include"] == 2 and s["n_exclude"] == 1
+
+
+def test_include_only_group_measured_against_cash():
+    rows = pd.DataFrame([_row(side="include", ticker="A.L")])
+    s = group_summary(decision_attribution(rows, _prices(), default_weight=0.10)).iloc[0]
+    assert s["net_contribution"] == pytest.approx(0.10, abs=1e-6)
+
+
+def test_exclude_only_group_measured_against_cash():
+    rows = pd.DataFrame([_row(side="exclude", ticker="A.L")])
+    s = group_summary(decision_attribution(rows, _prices(), default_weight=0.10)).iloc[0]
     # Avoiding a doubling costs 10 points
-    assert att.iloc[0]["contribution"] == pytest.approx(-0.10, abs=1e-6)
+    assert s["net_contribution"] == pytest.approx(-0.10, abs=1e-6)
 
 
-def test_rebalance_on_a_non_trading_day_still_prices():
-    """
-    Month-end rebalance dates are often holidays (31 Aug 2026 was a UK bank
-    holiday), so a series fetched from that date starts after it. The decision
-    must still be measurable, from the next available price.
-    """
-    prices = _prices()
-    decision_date = prices.index[0] - pd.Timedelta(days=3)
-    att = decision_attribution(
-        pd.DataFrame([_row(rebalance_date=str(decision_date.date()))]), prices
-    )
-    assert not pd.isna(att.iloc[0]["contribution"])
-    assert att.iloc[0]["return_in"] == pytest.approx(1.0, abs=1e-6)
+def test_separate_groups_are_attributed_separately():
+    rows = pd.DataFrame([
+        _row(group_id="g1", side="include", ticker="A.L"),
+        _row(group_id="g1", side="exclude", ticker="B.L"),
+        _row(group_id="g2", side="include", ticker="E.L"),
+        _row(group_id="g2", side="exclude", ticker="D.L"),
+    ])
+    s = group_summary(decision_attribution(rows, _prices())).set_index("group_id")
+    assert len(s) == 2
+    assert s.loc["g1", "net_contribution"] > 0
+    assert s.loc["g2", "net_contribution"] < 0
 
 
-def test_price_window_entirely_after_end_gives_nan():
-    """A decision dated long after all available prices cannot be measured."""
-    prices = _prices()
-    far_future = prices.index[-1] + pd.Timedelta(days=400)
-    att = decision_attribution(
-        pd.DataFrame([_row(rebalance_date=str(far_future.date()))]), prices,
-        as_of=far_future + pd.Timedelta(days=10),
-    )
-    # Both endpoints resolve to the last available price, so the return is zero
-    # rather than NaN — flat, not unmeasurable.
-    assert att.iloc[0]["contribution"] == pytest.approx(0.0, abs=1e-9)
+# ── data gaps and weights ──────────────────────────────────────────────────
 
-
-def test_missing_price_data_gives_nan_not_zero():
-    """A named ticker with no data must not be silently treated as cash."""
-    prices = _prices()
-    att = decision_attribution(pd.DataFrame([_row(in_ticker="MISSING.L")]), prices)
-    assert pd.isna(att.iloc[0]["contribution"])
+def test_missing_price_gives_nan_for_whole_group():
+    """A gap makes the group mean unreliable, so no row in it is scored."""
+    rows = pd.DataFrame([
+        _row(side="include", ticker="MISSING.L"),
+        _row(side="exclude", ticker="B.L"),
+    ])
+    att = decision_attribution(rows, _prices())
+    assert att["contribution"].isna().all()
+    assert pd.isna(group_summary(att).iloc[0]["net_contribution"])
 
 
 def test_row_weight_overrides_default():
-    prices = _prices()
-    att = decision_attribution(pd.DataFrame([_row(weight="0.20")]), prices, default_weight=0.10)
-    assert att.iloc[0]["weight"] == pytest.approx(0.20)
-    assert att.iloc[0]["contribution"] == pytest.approx(0.30, abs=1e-6)
+    rows = _pair().copy()
+    rows["weight"] = "0.20"
+    s = group_summary(decision_attribution(rows, _prices(), default_weight=0.10)).iloc[0]
+    assert s["net_contribution"] == pytest.approx(0.30, abs=1e-6)
 
 
 def test_closed_decision_stops_at_closed_on():
     prices = _prices()
     mid = prices.index[len(prices) // 2]
-    att = decision_attribution(
-        pd.DataFrame([_row(closed_on=str(mid.date()))]), prices
-    )
-    full = decision_attribution(pd.DataFrame([_row()]), prices)
-    assert att.iloc[0]["contribution"] < full.iloc[0]["contribution"]
-    assert att.iloc[0]["days_held"] < full.iloc[0]["days_held"]
+    closed = _pair().copy()
+    closed["closed_on"] = str(mid.date())
+    a = group_summary(decision_attribution(closed, prices)).iloc[0]["net_contribution"]
+    b = group_summary(decision_attribution(_pair(), prices)).iloc[0]["net_contribution"]
+    assert a < b
 
 
-def test_flat_pair_contributes_nothing():
+def test_rebalance_on_a_non_trading_day_still_prices():
+    """
+    Month-end rebalance dates are often holidays (31 Aug 2026 was a UK bank
+    holiday), so a series fetched from that date starts after it.
+    """
     prices = _prices()
-    att = decision_attribution(pd.DataFrame([_row(in_ticker="C.L", out_ticker="C.L")]), prices)
-    assert att.iloc[0]["contribution"] == pytest.approx(0.0, abs=1e-9)
+    before = prices.index[0] - pd.Timedelta(days=3)
+    rows = _pair().copy()
+    rows["rebalance_date"] = str(before.date())
+    att = decision_attribution(rows, prices)
+    assert not att["contribution"].isna().any()
 
 
 def test_empty_ledger_gives_empty_attribution():
     assert decision_attribution(empty_decisions(), _prices()).empty
+    assert group_summary(pd.DataFrame()).empty
+
+
+# ── book divergence (exact, handles position-count changes) ────────────────
+
+def _model_weights(tickers, weight=0.25) -> pd.Series:
+    return pd.Series({t: weight for t in tickers})
+
+
+def test_book_divergence_matches_hand_calculation():
+    """Even swap, same position count: no dilution, pure basket effect."""
+    prices = _prices()
+    model = _model_weights(["A.L", "B.L", "C.L", "D.L"], 0.25)
+    rows = pd.DataFrame([
+        _row(side="include", ticker="E.L"),   # -20%
+        _row(side="exclude", ticker="A.L"),   # +100%
+    ])
+    div = book_divergence(model, rows, prices, rebalance_date=prices.index[0])
+    # 4 positions before and after, so weights stay at 25%
+    assert div.set_index("ticker").loc["E.L", "weight_actual"] == pytest.approx(0.25)
+    # Swapping a doubling for a -20% should cost 0.25 * (−0.2 − 1.0) = −0.30
+    assert div["contribution"].sum() == pytest.approx(-0.30, abs=1e-6)
+
+
+def test_book_divergence_retained_names_are_diluted_when_scaling_up():
+    """
+    Adding a position without dropping one dilutes every retained holding.
+    That is a real cost and must appear explicitly.
+    """
+    prices = _prices()
+    model = _model_weights(["A.L", "B.L", "C.L"], 1 / 3)
+    rows = pd.DataFrame([_row(side="include", ticker="D.L")])
+    div = book_divergence(model, rows, prices, rebalance_date=prices.index[0]).set_index("ticker")
+
+    assert div.loc["D.L", "weight_actual"] == pytest.approx(0.25)
+    for t in ("A.L", "B.L", "C.L"):
+        assert div.loc[t, "role"] == "retained"
+        assert div.loc[t, "weight_diff"] < 0, "retained names must show dilution"
+        assert div.loc[t, "weight_actual"] == pytest.approx(0.25)
+
+
+def test_book_divergence_dilution_can_dominate_a_good_addition():
+    """
+    Adding a modest performer while diluting a strong retained book can be
+    net negative — the effect the basket view alone would miss.
+    """
+    prices = _prices()
+    # Retained book is A (+100%); adding D (+20%) dilutes it
+    model = _model_weights(["A.L"], 1.0)
+    rows = pd.DataFrame([_row(side="include", ticker="D.L")])
+    div = book_divergence(model, rows, prices, rebalance_date=prices.index[0])
+    # A: (0.5 − 1.0) × 1.0 = −0.50 ; D: 0.5 × 0.2 = +0.10 -> net −0.40
+    assert div["contribution"].sum() == pytest.approx(-0.40, abs=1e-6)
+
+
+def test_book_divergence_sums_weights_to_one():
+    prices = _prices()
+    model = _model_weights(["A.L", "B.L", "C.L"], 1 / 3)
+    rows = pd.DataFrame([
+        _row(side="include", ticker="D.L"),
+        _row(side="exclude", ticker="B.L"),
+    ])
+    div = book_divergence(model, rows, prices, rebalance_date=prices.index[0])
+    assert div["weight_actual"].sum() == pytest.approx(1.0, abs=1e-9)
+    assert div["weight_model"].sum() == pytest.approx(1.0, abs=1e-9)
+
+
+def test_book_divergence_roles_are_labelled():
+    prices = _prices()
+    model = _model_weights(["A.L", "B.L"], 0.5)
+    rows = pd.DataFrame([
+        _row(side="include", ticker="D.L"),
+        _row(side="exclude", ticker="B.L"),
+    ])
+    div = book_divergence(model, rows, prices, rebalance_date=prices.index[0]).set_index("ticker")
+    assert div.loc["D.L", "role"] == "include"
+    assert div.loc["B.L", "role"] == "exclude"
+    assert div.loc["A.L", "role"] == "retained"
+    assert div.loc["B.L", "weight_actual"] == 0.0
+
+
+def test_book_divergence_empty_inputs():
+    assert book_divergence(pd.Series(dtype=float), _pair(), _prices()).empty
+    assert book_divergence(_model_weights(["A.L"]), empty_decisions(), _prices()).empty
 
 
 # ── reason aggregation ─────────────────────────────────────────────────────
 
 def test_attribution_by_reason_aggregates():
-    prices = _prices()
-    rows = [
-        _row(reason_code="valuation"),                                    # good
-        _row(in_ticker="B.L", out_ticker="A.L", reason_code="valuation"),  # bad
-        _row(in_ticker="A.L", out_ticker="C.L", reason_code="deal_risk"),  # good
-    ]
-    by = attribution_by_reason(decision_attribution(pd.DataFrame(rows), prices))
-    val = by[by.reason_code == "valuation"].iloc[0]
-    assert val["decisions"] == 2
-    assert val["hit_rate"] == pytest.approx(0.5)
-    assert by[by.reason_code == "deal_risk"].iloc[0]["decisions"] == 1
+    rows = pd.DataFrame([
+        _row(side="include", ticker="A.L", reason_code="macro"),
+        _row(side="include", ticker="D.L", reason_code="macro"),
+        _row(side="exclude", ticker="B.L", reason_code="governance"),
+        _row(side="exclude", ticker="E.L", reason_code="governance"),
+    ])
+    by = attribution_by_reason(decision_attribution(rows, _prices()))
+    assert set(by["reason_code"]) == {"macro", "governance"}
+    assert by[by.reason_code == "macro"].iloc[0]["decisions"] == 2
 
 
 def test_attribution_by_reason_handles_empty():

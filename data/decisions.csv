@@ -1,0 +1,8 @@
+rebalance_date,run_id,group_id,side,ticker,model_rank,reason_code,rationale,notion_url,weight,recorded_on,closed_on
+2026-08-31,20260907_225024,2026-08-31-rebalance,include,PAF.L,169,macro,Kept despite poor recent performance: like the longer-term 12m momentum and want gold exposure as a macro thematic hedge.,,0.0909,2026-10-04,
+2026-08-31,20260907_225024,2026-08-31-rebalance,include,RSW.L,39,signal_timing,"Kept despite falling out of the rankings — more recent momentum looks strong, so the blended signal reads stale on this name.",,0.0909,2026-10-04,
+2026-08-31,20260907_225024,2026-08-31-rebalance,include,MPE.L,44,turnover,"Kept: close to the top 10 so selling is an inefficient round trip for a marginal ranking gain, and it gives commodities exposure from a macro perspective.",,0.0909,2026-10-04,
+2026-08-31,20260907_225024,2026-08-31-rebalance,include,CGEO.L,28,concentration,"Kept: decent recent performance and a good diversification effect — profits are generated outside the UK, unlike the rest of the book. Scaled the portfolio to 11 positions to hold it.",,0.0909,2026-10-04,
+2026-08-31,20260907_225024,2026-08-31-rebalance,exclude,SCT.L,7,concentration,"Skipped: too similar to CCC (both UK value-added IT resellers), wanted to reduce concentrated exposure to that business model.",,0.0909,2026-10-04,
+2026-08-31,20260907_225024,2026-08-31-rebalance,exclude,HAS.L,3,fundamentals,Skipped: believe the legacy recruitment sector is fundamentally challenged by AI disintermediating agency hiring.,,0.0909,2026-10-04,
+2026-08-31,20260907_225024,2026-08-31-rebalance,exclude,TRST.L,5,governance,Sold: recent poor momentum plus accounting errors in the latest results which sent the stock down heavily.,,0.0909,2026-10-04,

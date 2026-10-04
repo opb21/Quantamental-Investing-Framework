@@ -1,16 +1,18 @@
 """
 Recording and evaluating discretionary departures from the model portfolio.
 
-The model portfolio is the benchmark. A discretionary decision is not "I bought
-X" but "I bought X *instead of* Y", so every row carries its own counterfactual
-and its contribution is directly attributable:
+The model portfolio is the benchmark. A divergence is a **group**: a set of
+names kept or added that the model did not hold, against a set of model names
+skipped or sold. Attribution nets across the group rather than pairing names
+one-to-one, because that is how the decision is actually made — "I kept these
+three and skipped those three", not "I bought PAF *because of* SCT".
 
-    contribution = weight x (return of what you bought - return of what you did not)
+    group contribution = weight x (sum of include returns - sum of exclude returns)
 
-An empty side means cash: adding a name without dropping one is measured
-against a zero return, as is dropping one without a replacement. That is an
-approximation — in practice the capital comes from or goes to the rest of the
-book — but it is transparent and does not require modelling the funding.
+Each ticker still carries its own reason code and rationale, since that is
+where the reasoning lives and what aggregates into a usable pattern. A
+one-for-one swap is just a group with a single name on each side, so the
+pairwise case is a special case rather than a separate mechanism.
 
 Naming note: ``_apply_overrides`` in run_sweep.py already means *config*
 overrides. These are decisions about holdings, hence "discretion".
@@ -19,32 +21,38 @@ from pathlib import Path
 
 import pandas as pd
 
-# Controlled vocabulary. Individual decisions are far too few to judge; reason
-# codes are what aggregate quickly enough to reveal a pattern ("my deal-risk
-# calls help, my valuation calls cost me") long before any single call is
-# statistically meaningful.
+# Controlled vocabulary. Individual decisions are far too few to judge;
+# reason codes are what aggregate quickly enough to reveal a pattern ("my
+# macro calls help, my valuation calls cost me") long before any single
+# decision is statistically meaningful.
 REASON_CODES = [
+    "macro",            # thematic or top-down exposure the model cannot see
+    "fundamentals",     # business quality, structural threat to the industry
     "valuation",
-    "deal_risk",
-    "governance",
-    "fundamentals",
-    "data_doubt",
-    "conviction",
+    "governance",       # accounting, board, disclosure concerns
+    "deal_risk",        # takeover or corporate-action payoff skew
+    "concentration",    # avoiding correlated or duplicated exposure
+    "turnover",         # avoiding a round trip for a marginal ranking gain
+    "signal_timing",    # the signal looks stale or mis-timed for this name
+    "data_doubt",       # the model's inputs look wrong for this name
+    "conviction",       # judgement with no more specific category
     "other",
 ]
+
+SIDES = ["include", "exclude"]
 
 DECISION_COLUMNS = [
     "rebalance_date",   # the rebalance this decision applies to
     "run_id",           # pins the counterfactual to a specific model run
-    "in_ticker",        # bought instead of out_ticker; blank = funded to cash
-    "out_ticker",       # the model name displaced; blank = added from cash
-    "model_rank_in",    # where in_ticker ranked at the time
-    "model_rank_out",   # where out_ticker ranked at the time
+    "group_id",         # rows sharing one net against each other as a basket
+    "side",             # include = held against the model; exclude = skipped
+    "ticker",
+    "model_rank",       # where the model ranked it at the time
     "reason_code",
     "rationale",
     "notion_url",
-    "weight",           # blank = use the caller's default (usually 1/n_positions)
-    "recorded_on",      # set once when the row is first saved
+    "weight",           # blank = the caller's default (usually 1/n_positions)
+    "recorded_on",      # stamped on first save
     "closed_on",        # blank = still live
 ]
 
@@ -58,18 +66,52 @@ def load_decisions(path: str | Path) -> pd.DataFrame:
     """
     Read the decision ledger, returning an empty one if the file does not exist.
 
-    Missing columns are added rather than raising, so a ledger written by an
-    older version still loads.
+    Ledgers written against the earlier pairwise schema (in_ticker/out_ticker)
+    are converted on read: each side becomes its own row, sharing a group_id so
+    the pair still nets together.
     """
     p = Path(path)
     if not p.exists():
         return empty_decisions()
 
     df = pd.read_csv(p, dtype=str).fillna("")
+
+    if "in_ticker" in df.columns or "out_ticker" in df.columns:
+        df = _migrate_pairwise(df)
+
     for col in DECISION_COLUMNS:
         if col not in df.columns:
             df[col] = ""
     return df[DECISION_COLUMNS]
+
+
+def _migrate_pairwise(df: pd.DataFrame) -> pd.DataFrame:
+    """Expand the old one-row-per-swap layout into one row per ticker."""
+    rows = []
+    for i, row in df.iterrows():
+        gid = str(row.get("group_id", "")).strip() or f"{row.get('rebalance_date', '')}-p{i + 1}"
+        for side, tcol, rcol in (
+            ("include", "in_ticker", "model_rank_in"),
+            ("exclude", "out_ticker", "model_rank_out"),
+        ):
+            ticker = str(row.get(tcol, "")).strip()
+            if not ticker:
+                continue
+            rows.append({
+                "rebalance_date": row.get("rebalance_date", ""),
+                "run_id": row.get("run_id", ""),
+                "group_id": gid,
+                "side": side,
+                "ticker": ticker,
+                "model_rank": row.get(rcol, ""),
+                "reason_code": row.get("reason_code", ""),
+                "rationale": row.get("rationale", ""),
+                "notion_url": row.get("notion_url", ""),
+                "weight": row.get("weight", ""),
+                "recorded_on": row.get("recorded_on", ""),
+                "closed_on": row.get("closed_on", ""),
+            })
+    return pd.DataFrame(rows) if rows else empty_decisions()
 
 
 def save_decisions(df: pd.DataFrame, path: str | Path) -> None:
@@ -90,8 +132,8 @@ def validate_decisions(
     """
     Return a list of human-readable problems; empty means the ledger is valid.
 
-    Validation is deliberately returned rather than raised so the UI can show
-    every problem at once instead of failing on the first.
+    Problems are returned rather than raised so the UI can show every one at
+    once instead of failing on the first.
     """
     errors: list[str] = []
     if df.empty:
@@ -112,16 +154,15 @@ def validate_decisions(
             except (ValueError, TypeError):
                 errors.append(f"{label}: '{date}' is not a valid date.")
 
-        tin = str(row.get("in_ticker", "")).strip()
-        tout = str(row.get("out_ticker", "")).strip()
-        if not tin and not tout:
-            errors.append(f"{label}: needs an in_ticker, an out_ticker, or both.")
-        if tin and tout and tin == tout:
-            errors.append(f"{label}: in_ticker and out_ticker are both {tin}.")
-        if known:
-            for t, side in ((tin, "in_ticker"), (tout, "out_ticker")):
-                if t and t not in known:
-                    errors.append(f"{label}: {side} '{t}' is not in the universe.")
+        ticker = str(row.get("ticker", "")).strip()
+        if not ticker:
+            errors.append(f"{label}: ticker is required.")
+        elif known and ticker not in known:
+            errors.append(f"{label}: ticker '{ticker}' is not in the universe.")
+
+        side = str(row.get("side", "")).strip()
+        if side not in SIDES:
+            errors.append(f"{label}: side must be 'include' or 'exclude', got '{side}'.")
 
         reason = str(row.get("reason_code", "")).strip()
         if reason and reason not in REASON_CODES:
@@ -130,14 +171,20 @@ def validate_decisions(
             )
 
         if not str(row.get("rationale", "")).strip():
-            # The rationale is the whole point of the exercise, so this is an
-            # error rather than a warning.
+            # The rationale is the whole point of the exercise.
             errors.append(f"{label}: rationale is required — record why, before the outcome.")
 
-        key = (date, tin, tout)
+        key = (date, str(row.get("group_id", "")).strip(), ticker)
         if key in seen:
-            errors.append(f"{label}: duplicates an earlier row ({date} {tin or '-'}/{tout or '-'}).")
+            errors.append(f"{label}: {ticker} appears twice in the same group.")
         seen.add(key)
+
+    # A ticker on both sides of one group is contradictory.
+    if not df.empty and {"group_id", "ticker", "side"} <= set(df.columns):
+        grouped = df.groupby([df["group_id"].astype(str), df["ticker"].astype(str)])["side"]
+        for (gid, ticker), sides in grouped:
+            if len(set(s.strip() for s in sides)) > 1:
+                errors.append(f"Group '{gid}': {ticker} is both an include and an exclude.")
 
     return errors
 
@@ -148,9 +195,9 @@ def _price_at(series: pd.Series, when: pd.Timestamp) -> float | None:
     to the first observation after it.
 
     The forward fallback matters: rebalance dates are month-ends, which are
-    routinely not trading days (31 August 2026 was a UK bank holiday), and a
-    price series fetched from the rebalance date therefore starts *after* it.
-    Executing at the next available price is also what happens in practice.
+    routinely not trading days (31 August 2026 was a UK bank holiday), so a
+    series fetched from the rebalance date starts *after* it. Executing at the
+    next available price is also what happens in practice.
     """
     if series.empty:
         return None
@@ -173,9 +220,8 @@ def _period_return(
     end: pd.Timestamp,
 ) -> float | None:
     """
-    Price return between two dates. Returns None when the ticker or either
-    endpoint is unavailable, so the caller can distinguish "no position" from
-    "no data".
+    Price return between two dates. None when the ticker or either endpoint is
+    unavailable, so a data gap stays distinguishable from a flat return.
     """
     if not ticker or ticker not in prices.columns:
         return None
@@ -195,37 +241,31 @@ def decision_attribution(
     default_weight: float = 0.10,
 ) -> pd.DataFrame:
     """
-    Contribution of each decision, in portfolio percentage points.
+    Per-ticker view of every recorded decision.
 
-    Each decision runs from its rebalance_date until ``closed_on`` if set,
-    otherwise until ``as_of`` (default: the last date in ``prices``).
+    ``contribution`` is the ticker's return relative to the mean of its whole
+    group, signed by side: an include that beat the group average helped, an
+    exclude that beat it hurt (you were wrong to skip it). Defined this way the
+    per-ticker figures sum to the group total for a balanced group, and the
+    one-for-one case reduces to weight x (r_in - r_out) / 2 per side, which
+    sums to the familiar pairwise result.
 
-    Parameters
-    ----------
-    decisions : pd.DataFrame
-        Ledger rows, as produced by load_decisions().
-    prices : pd.DataFrame
-        Daily prices covering every ticker referenced, columns = tickers.
-    as_of : date-like, optional
-        End of the evaluation window for still-live decisions.
-    default_weight : float
-        Position weight used when a row does not specify one — normally
-        1 / n_positions for the model portfolio.
+    ``weighted_return`` is simply weight x return, signed by side — what the
+    name added to or cost the book in isolation, with no counterfactual.
 
     Returns
     -------
     pd.DataFrame
-        One row per decision with return_in, return_out, weight and
-        contribution. contribution is NaN when a needed price is missing,
-        rather than silently counting the leg as zero.
+        One row per decision. ``asset_return`` is NaN where a price was
+        unavailable, and ``contribution`` is NaN for every row of a group that
+        contains such a gap, since the group mean would be unreliable.
     """
+    cols = [
+        "rebalance_date", "group_id", "side", "ticker", "reason_code",
+        "days_held", "asset_return", "weight", "weighted_return", "contribution",
+    ]
     if decisions.empty:
-        return pd.DataFrame(
-            columns=[
-                "rebalance_date", "in_ticker", "out_ticker", "reason_code",
-                "days_held", "return_in", "return_out", "weight", "contribution",
-            ]
-        )
+        return pd.DataFrame(columns=cols)
 
     end_default = pd.Timestamp(as_of) if as_of is not None else (
         prices.index[-1] if len(prices) else None
@@ -246,8 +286,9 @@ def decision_attribution(
         if end is None:
             continue
 
-        tin = str(row.get("in_ticker", "")).strip()
-        tout = str(row.get("out_ticker", "")).strip()
+        ticker = str(row.get("ticker", "")).strip()
+        side = str(row.get("side", "")).strip()
+        sign = 1.0 if side == "include" else -1.0
 
         raw_w = str(row.get("weight", "")).strip()
         try:
@@ -255,45 +296,196 @@ def decision_attribution(
         except ValueError:
             weight = default_weight
 
-        r_in = _period_return(prices, tin, start, end)
-        r_out = _period_return(prices, tout, start, end)
-
-        # An empty side is cash, which returns zero. A named side with no price
-        # data is a gap, and must not be silently treated as cash.
-        leg_in = 0.0 if not tin else r_in
-        leg_out = 0.0 if not tout else r_out
-        contribution = (
-            weight * (leg_in - leg_out)
-            if leg_in is not None and leg_out is not None
-            else float("nan")
-        )
+        r = _period_return(prices, ticker, start, end)
 
         rows.append({
             "rebalance_date": start.date(),
-            "in_ticker": tin,
-            "out_ticker": tout,
+            "group_id": str(row.get("group_id", "")).strip() or str(start.date()),
+            "side": side,
+            "ticker": ticker,
             "reason_code": str(row.get("reason_code", "")).strip(),
             "days_held": (end - start).days,
-            "return_in": r_in,
-            "return_out": r_out,
+            "asset_return": r,
             "weight": weight,
-            "contribution": contribution,
+            "weighted_return": sign * weight * r if r is not None else float("nan"),
+            "_sign": sign,
         })
 
-    return pd.DataFrame(rows)
+    att = pd.DataFrame(rows)
+    if att.empty:
+        return pd.DataFrame(columns=cols)
+
+    # Contribution is measured against the group mean, so a group with any
+    # missing price yields NaN throughout rather than a mean built on a hole.
+    att["contribution"] = float("nan")
+    for gid, grp in att.groupby("group_id"):
+        if grp["asset_return"].isna().any():
+            continue
+        group_mean = grp["asset_return"].mean()
+        att.loc[grp.index, "contribution"] = (
+            grp["_sign"] * grp["weight"] * (grp["asset_return"] - group_mean)
+        )
+
+    return att[cols]
+
+
+def group_summary(attribution: pd.DataFrame) -> pd.DataFrame:
+    """
+    Net effect of each divergence group.
+
+    ``net_contribution`` is weight x (sum of include returns - sum of exclude
+    returns): the honest basket swap, with any size imbalance implicitly funded
+    from cash at a zero return. ``balanced`` flags whether the group has equal
+    numbers of includes and excludes — when it does, the per-ticker
+    contributions in ``decision_attribution`` sum to this figure.
+    """
+    cols = ["group_id", "rebalance_date", "n_include", "n_exclude", "balanced",
+            "include_return", "exclude_return", "net_contribution"]
+    if attribution.empty:
+        return pd.DataFrame(columns=cols)
+
+    rows = []
+    for gid, grp in attribution.groupby("group_id"):
+        inc = grp[grp["side"] == "include"]
+        exc = grp[grp["side"] == "exclude"]
+        weight = float(grp["weight"].iloc[0])
+
+        if grp["asset_return"].isna().any():
+            net = float("nan")
+            inc_r = exc_r = float("nan")
+        else:
+            inc_r = float(inc["asset_return"].mean()) if not inc.empty else 0.0
+            exc_r = float(exc["asset_return"].mean()) if not exc.empty else 0.0
+            net = weight * (inc["asset_return"].sum() - exc["asset_return"].sum())
+
+        rows.append({
+            "group_id": gid,
+            "rebalance_date": grp["rebalance_date"].iloc[0],
+            "n_include": len(inc),
+            "n_exclude": len(exc),
+            "balanced": len(inc) == len(exc),
+            "include_return": inc_r,
+            "exclude_return": exc_r,
+            "net_contribution": net,
+        })
+
+    return pd.DataFrame(rows)[cols].sort_values("rebalance_date")
+
+
+def book_divergence(
+    model_weights: pd.Series,
+    decisions: pd.DataFrame,
+    prices: pd.DataFrame,
+    as_of=None,
+    rebalance_date=None,
+) -> pd.DataFrame:
+    """
+    Exact decomposition of actual book return minus model book return.
+
+    The basket view in ``group_summary`` answers "were the names I swapped
+    better than the names I skipped". It does not capture a change in the
+    *number* of positions: holding eleven equally weighted names instead of
+    ten dilutes every retained holding from 10% to 9.09%, which has its own
+    effect on return regardless of whether the swaps were good.
+
+    This computes the whole difference from first principles:
+
+        divergence = sum over all tickers of (actual weight - model weight) x return
+
+    which is exact for any position count, any imbalance between includes and
+    excludes, and any dilution of retained names. Retained holdings appear
+    with a small negative weight difference when the book was scaled up, so
+    the cost of widening is explicit rather than assumed away.
+
+    The actual book is reconstructed as: the model's holdings, less excluded
+    tickers, plus included tickers — equally weighted across whatever that
+    leaves.
+
+    Parameters
+    ----------
+    model_weights : pd.Series
+        The model's target weights at the rebalance, indexed by ticker.
+    decisions : pd.DataFrame
+        Ledger rows for the rebalance in question.
+    prices : pd.DataFrame
+        Daily prices covering every ticker involved.
+    as_of : date-like, optional
+        End of the measurement window (default: last date in ``prices``).
+    rebalance_date : date-like, optional
+        Start of the window. Defaults to the earliest rebalance_date in
+        ``decisions``.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per ticker with role, weight_model, weight_actual,
+        weight_diff, asset_return and contribution. contribution sums to the
+        total divergence in portfolio percentage points.
+    """
+    cols = ["ticker", "role", "weight_model", "weight_actual", "weight_diff",
+            "asset_return", "contribution"]
+    if decisions.empty or model_weights is None or model_weights.empty:
+        return pd.DataFrame(columns=cols)
+
+    if rebalance_date is None:
+        dates = pd.to_datetime(decisions["rebalance_date"], errors="coerce").dropna()
+        if dates.empty:
+            return pd.DataFrame(columns=cols)
+        rebalance_date = dates.min()
+    start = pd.Timestamp(rebalance_date)
+    end = pd.Timestamp(as_of) if as_of is not None else (
+        prices.index[-1] if len(prices) else None
+    )
+    if end is None:
+        return pd.DataFrame(columns=cols)
+
+    model_held = model_weights[model_weights > 0]
+    sides = decisions.set_index(decisions["ticker"].astype(str).str.strip())["side"]
+    includes = [t for t, s in sides.items() if str(s).strip() == "include"]
+    excludes = [t for t, s in sides.items() if str(s).strip() == "exclude"]
+
+    actual = [t for t in model_held.index if t not in excludes]
+    actual += [t for t in includes if t not in actual]
+    w_actual = (1.0 / len(actual)) if actual else 0.0
+
+    rows = []
+    for ticker in sorted(set(model_held.index) | set(actual)):
+        wm = float(model_held.get(ticker, 0.0))
+        wa = w_actual if ticker in actual else 0.0
+        if ticker in includes:
+            role = "include"
+        elif ticker in excludes:
+            role = "exclude"
+        else:
+            role = "retained"
+
+        r = _period_return(prices, ticker, start, end)
+        diff = wa - wm
+        rows.append({
+            "ticker": ticker,
+            "role": role,
+            "weight_model": wm,
+            "weight_actual": wa,
+            "weight_diff": diff,
+            "asset_return": r,
+            "contribution": diff * r if r is not None else float("nan"),
+        })
+
+    return pd.DataFrame(rows)[cols]
 
 
 def attribution_by_reason(attribution: pd.DataFrame) -> pd.DataFrame:
     """
-    Aggregate contributions by reason code — the level at which a pattern is
-    likely to emerge first.
+    Aggregate per-ticker contributions by reason code — the level at which a
+    pattern can emerge while individual decisions are still pure noise.
     """
+    cols = ["reason_code", "decisions", "hit_rate", "total_contribution"]
     if attribution.empty or "reason_code" not in attribution.columns:
-        return pd.DataFrame(columns=["reason_code", "decisions", "hit_rate", "total_contribution"])
+        return pd.DataFrame(columns=cols)
 
     valid = attribution.dropna(subset=["contribution"])
     if valid.empty:
-        return pd.DataFrame(columns=["reason_code", "decisions", "hit_rate", "total_contribution"])
+        return pd.DataFrame(columns=cols)
 
     grouped = valid.groupby(valid["reason_code"].replace("", "unspecified"))
     return (

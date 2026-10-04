@@ -2135,22 +2135,22 @@ def _render_decisions(db_path: str) -> None:
     """
     Record and evaluate discretionary departures from the model portfolio.
 
-    The model is the benchmark: each row says "I bought X instead of Y", which
-    makes the counterfactual explicit and the contribution attributable.
-
-    The whole ledger is editable. The value of writing a rationale before the
-    outcome is known rests on the author, not on the tool preventing edits;
-    `recorded_on` is stamped once as metadata, and git history shows any later
-    change to the file.
+    The model is the benchmark. A divergence is recorded as a *group*: names
+    kept or added that the model did not hold, against model names skipped or
+    sold. Attribution nets across the group, because that is how the decision
+    is actually made — "I kept these and skipped those" — rather than forcing
+    an artificial one-for-one pairing. Each ticker keeps its own reason and
+    rationale, which is what aggregates into a usable pattern.
     """
     from src.analytics.discretion import (
-        REASON_CODES, attribution_by_reason, decision_attribution,
-        empty_decisions, load_decisions, save_decisions, validate_decisions,
+        REASON_CODES, SIDES, attribution_by_reason, book_divergence,
+        decision_attribution, empty_decisions, group_summary, load_decisions,
+        save_decisions, validate_decisions,
     )
 
     st.caption(
-        "Track the calls you make against the model, and what they cost or earned. "
-        "Each row is a swap: what you bought, and the model name it displaced."
+        "Track the calls you make against the model and what they cost or earned. "
+        "Rows sharing a **group** net against each other as one basket."
     )
 
     runs = list_runs(db_path)
@@ -2168,7 +2168,7 @@ def _render_decisions(db_path: str) -> None:
         return
 
     selected_label = st.selectbox(
-        "Model run this decision set is measured against",
+        "Model run these decisions are measured against",
         list(dir_map.keys()), key="dec_run",
         help="Pins the counterfactual. Most recent run first.",
     )
@@ -2190,49 +2190,52 @@ def _render_decisions(db_path: str) -> None:
         st.warning("Selected run has no rebalances.")
         return
     current_rebalance = pd.Timestamp(r_dates[-1])
-    held = cohort_at(weights, current_rebalance)
-    default_weight = (1.0 / len(held)) if held else 0.10
-
-    universe = sorted(scores.columns.tolist()) if scores is not None else sorted(weights.columns.tolist())
+    model_weights = weights.loc[current_rebalance]
+    model_weights = model_weights[model_weights > 0]
+    universe = (
+        sorted(scores.columns.tolist()) if scores is not None
+        else sorted(weights.columns.tolist())
+    )
 
     ledger = load_decisions(_DECISIONS_PATH)
 
-    # ── Editor ─────────────────────────────────────────────────────────────
+    # -- Editor ------------------------------------------------------------
     st.subheader("Decision ledger")
-
+    n_inc = int((ledger["side"] == "include").sum()) if not ledger.empty else 0
+    n_exc = int((ledger["side"] == "exclude").sum()) if not ledger.empty else 0
+    implied = max(len(model_weights) - n_exc + n_inc, 1)
     st.caption(
-        f"New rows default to the **{current_rebalance:%d %b %Y}** rebalance · "
-        f"model holds {len(held)} names · default weight {default_weight:.1%}"
+        f"Model holds **{len(model_weights)}** names at {current_rebalance:%d %b %Y}. "
+        f"Ledger records {n_inc} include(s) and {n_exc} exclude(s), implying an "
+        f"**{implied}**-position book at {1 / implied:.2%} each. "
+        "Rows sharing a group id net together; the default group is the rebalance date."
     )
 
     edited = st.data_editor(
         ledger if not ledger.empty else empty_decisions(),
-        num_rows="dynamic",
-        hide_index=True,
-        use_container_width=True,
+        num_rows="dynamic", hide_index=True, use_container_width=True,
         key="dec_editor",
         column_config={
             "rebalance_date": st.column_config.TextColumn(
-                "Rebalance", default=str(current_rebalance.date()), width="small"
-            ),
+                "Rebalance", default=str(current_rebalance.date()), width="small"),
             "run_id": st.column_config.TextColumn("Run", default=run_id, width="small"),
-            "in_ticker": st.column_config.SelectboxColumn(
-                "Bought", options=universe, width="small",
-                help="The name you added. Leave blank if you only dropped one.",
-            ),
-            "out_ticker": st.column_config.SelectboxColumn(
-                "Instead of", options=universe, width="small",
-                help="The model name it displaced. Leave blank if funded from cash.",
-            ),
-            "model_rank_in": st.column_config.NumberColumn("Rank in", width="small"),
-            "model_rank_out": st.column_config.NumberColumn("Rank out", width="small"),
+            "group_id": st.column_config.TextColumn(
+                "Group", default=f"{current_rebalance.date()}-rebalance", width="small",
+                help="Rows with the same group id are attributed as one basket."),
+            "side": st.column_config.SelectboxColumn(
+                "Side", options=SIDES, default="include", width="small",
+                help="include = held against the model; exclude = model name skipped or sold."),
+            "ticker": st.column_config.SelectboxColumn(
+                "Ticker", options=universe, width="small"),
+            "model_rank": st.column_config.NumberColumn("Model rank", width="small"),
             "reason_code": st.column_config.SelectboxColumn(
-                "Reason", options=REASON_CODES, width="small"
-            ),
-            "rationale": st.column_config.TextColumn("Rationale", width="large", required=True),
+                "Reason", options=REASON_CODES, width="small"),
+            "rationale": st.column_config.TextColumn(
+                "Rationale", width="large", required=True),
             "notion_url": st.column_config.LinkColumn("Notion", width="small"),
-            "weight": st.column_config.TextColumn("Weight", width="small",
-                                                  help=f"Blank = {default_weight:.1%}"),
+            "weight": st.column_config.TextColumn(
+                "Weight", width="small",
+                help=f"Blank = {1 / implied:.2%} (1 / position count)"),
             "recorded_on": st.column_config.TextColumn("Recorded", width="small"),
             "closed_on": st.column_config.TextColumn("Closed", width="small"),
         },
@@ -2245,16 +2248,19 @@ def _render_decisions(db_path: str) -> None:
     if st.button("Save ledger", type="primary", disabled=bool(errors), key="dec_save"):
         to_save = edited.copy()
         today = pd.Timestamp.today().strftime("%Y-%m-%d")
-        # Stamped once on first save and left alone thereafter, so it records
-        # when a decision was first written rather than when it was last edited.
+        # Stamped on first save and left alone, so it records when a decision
+        # was first written rather than when it was last edited.
         to_save["recorded_on"] = [
             r if str(r).strip() else today for r in to_save.get("recorded_on", "")
         ]
         save_decisions(to_save, _DECISIONS_PATH)
-        st.success(f"Saved {len(to_save)} decision(s) to data/decisions.csv — commit it to timestamp the record.")
+        st.success(
+            f"Saved {len(to_save)} row(s) to data/decisions.csv — "
+            "commit it to timestamp the record."
+        )
         st.cache_data.clear()
 
-    # ── Evaluation ─────────────────────────────────────────────────────────
+    # -- Evaluation --------------------------------------------------------
     st.divider()
     st.subheader("Did the calls work?")
 
@@ -2263,42 +2269,39 @@ def _render_decisions(db_path: str) -> None:
         st.info("No decisions recorded yet. Add a row above to start tracking.")
         return
 
-    tickers = sorted({
-        t for col in ("in_ticker", "out_ticker")
-        for t in full[col].astype(str).str.strip().tolist() if t
-    })
-    if not tickers:
-        st.info("No tickers recorded yet.")
-        return
-
+    tickers = sorted(
+        {t for t in full["ticker"].astype(str).str.strip() if t} | set(model_weights.index)
+    )
     earliest = pd.to_datetime(full["rebalance_date"], errors="coerce").min()
     if pd.isna(earliest):
         st.warning("No valid rebalance dates in the ledger.")
         return
 
-    prices = _cached_prices_since(tuple(tickers), earliest.strftime("%Y-%m-%d"))
+    prices = _cached_prices_since(
+        tuple(tickers), (earliest - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+    )
     if prices.empty:
         st.warning("Could not fetch prices for the recorded tickers.")
         return
 
-    att = decision_attribution(full, prices, default_weight=default_weight)
+    att = decision_attribution(full, prices, default_weight=1.0 / implied)
     if att.empty:
         st.info("Nothing to evaluate yet.")
         return
 
-    scored = att.dropna(subset=["contribution"])
-    total = float(scored["contribution"].sum()) if not scored.empty else 0.0
-    hit = float((scored["contribution"] > 0).mean()) if not scored.empty else float("nan")
+    groups = group_summary(att)
+    div = book_divergence(model_weights, full, prices, rebalance_date=current_rebalance)
 
+    # The exact book difference is the honest headline: it includes the effect
+    # of changing the number of positions, which the basket view cannot see.
+    total = float(div["contribution"].sum()) if not div.empty else float("nan")
+    scored = att.dropna(subset=["contribution"])
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Decisions", str(len(att)))
-    m2.metric("Net contribution", f"{total:+.2%}")
-    m3.metric("Hit rate", "—" if pd.isna(hit) else f"{hit:.0%}")
+    m2.metric("Book divergence", "-" if pd.isna(total) else f"{total:+.2%}",
+              help="Exact: actual book return minus model book return.")
+    m3.metric("Hit rate", "-" if scored.empty else f"{(scored['contribution'] > 0).mean():.0%}")
     m4.metric("Unpriced", str(int(att["contribution"].isna().sum())))
-
-    show = att.copy()
-    show["return_in"] = show["return_in"].astype(float)
-    show["return_out"] = show["return_out"].astype(float)
 
     def _colour(col):
         return [
@@ -2307,34 +2310,71 @@ def _render_decisions(db_path: str) -> None:
             for v in col
         ]
 
+    st.markdown(
+        "**Per decision** — contribution is the name's return against its group "
+        "average, signed by side."
+    )
     st.dataframe(
-        show.style
-        .apply(_colour, subset=["contribution"])
-        .format({
-            "return_in": "{:+.1%}", "return_out": "{:+.1%}",
-            "weight": "{:.1%}", "contribution": "{:+.2%}",
-        }, na_rep="—"),
+        att[["rebalance_date", "group_id", "side", "ticker", "reason_code",
+             "days_held", "asset_return", "weight", "contribution"]]
+        .style.apply(_colour, subset=["contribution"])
+        .format({"asset_return": "{:+.1%}", "weight": "{:.2%}",
+                 "contribution": "{:+.2%}"}, na_rep="-"),
         hide_index=True, use_container_width=True,
     )
-    st.caption(
-        "Contribution = weight × (return of what you bought − return of what you displaced), "
-        "in portfolio percentage points. A blank side is treated as cash (zero return); "
-        "“—” means a price was unavailable and the decision is excluded from the totals."
-    )
+
+    if not groups.empty:
+        st.markdown(
+            "**By group** — the basket swap: mean include return against mean "
+            "exclude return."
+        )
+        st.dataframe(
+            groups.style.apply(_colour, subset=["net_contribution"]).format(
+                {"include_return": "{:+.1%}", "exclude_return": "{:+.1%}",
+                 "net_contribution": "{:+.2%}"}, na_rep="-"),
+            hide_index=True, use_container_width=True,
+        )
+        if (~groups["balanced"]).any():
+            st.caption(
+                "Unbalanced group(s): includes and excludes differ in number, so the "
+                "position count changed. The basket figure cannot capture the effect "
+                "of that — read the exact decomposition below instead."
+            )
+
+    if not div.empty:
+        st.markdown(
+            "**Exact book divergence** — every position's weight change times its "
+            "return. Sums to the true difference between your book and the model's, "
+            "including the dilution of retained names when the position count changes."
+        )
+        st.dataframe(
+            div.style.apply(_colour, subset=["contribution"]).format(
+                {"weight_model": "{:.2%}", "weight_actual": "{:.2%}",
+                 "weight_diff": "{:+.2%}", "asset_return": "{:+.1%}",
+                 "contribution": "{:+.3%}"}, na_rep="-"),
+            hide_index=True, use_container_width=True,
+        )
+        by_role = div.groupby("role")["contribution"].sum()
+        if len(by_role):
+            cols = st.columns(len(by_role))
+            for col, (role, value) in zip(cols, by_role.items()):
+                col.metric(str(role).title(), f"{value:+.2%}")
 
     by_reason = attribution_by_reason(att)
     if not by_reason.empty:
-        st.subheader("By reason code")
+        st.markdown("**By reason code** — where a pattern will show up first.")
         st.dataframe(
-            by_reason.style.format({"hit_rate": "{:.0%}", "total_contribution": "{:+.2%}"}),
+            by_reason.style.format({"hit_rate": "{:.0%}",
+                                    "total_contribution": "{:+.2%}"}),
             hide_index=True, use_container_width=True,
         )
 
     st.warning(
-        "**Read these numbers with care.** At a handful of decisions a quarter, against "
-        "single-stock dispersion of tens of percent, this cannot distinguish skill from luck "
-        "for years. Its near-term value is the discipline of writing the reason down before "
-        "the outcome, and spotting systematic bias — not the running total."
+        "**Read these numbers with care.** At a handful of decisions a quarter, "
+        "against single-stock dispersion of tens of percent, this cannot separate "
+        "skill from luck for years. Its near-term value is the discipline of writing "
+        "the reason down before the outcome, and spotting systematic bias — not the "
+        "running total."
     )
 
 
