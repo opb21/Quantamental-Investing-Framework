@@ -42,7 +42,8 @@ REASON_CODES = [
 SIDES = ["include", "exclude"]
 
 DECISION_COLUMNS = [
-    "rebalance_date",   # the rebalance this decision applies to
+    "rebalance_date",   # the model's signal date — pins the counterfactual
+    "executed_on",      # when the trade actually happened; blank = rebalance_date
     "run_id",           # pins the counterfactual to a specific model run
     "group_id",         # rows sharing one net against each other as a basket
     "side",             # include = held against the model; exclude = skipped
@@ -55,6 +56,28 @@ DECISION_COLUMNS = [
     "recorded_on",      # stamped on first save
     "closed_on",        # blank = still live
 ]
+
+
+def measurement_start(row) -> pd.Timestamp | None:
+    """
+    When a decision's clock starts: ``executed_on`` if set, else
+    ``rebalance_date``.
+
+    These are routinely different. The model's signal is dated to its
+    rebalance, but the trade happens whenever you get to it — a month later is
+    not unusual. Measuring from the signal date would credit or charge the
+    decision with price action over a period the position was not held, so the
+    window has to start at execution. The model counterfactual is measured
+    from the same date, keeping the comparison like-for-like.
+    """
+    for field in ("executed_on", "rebalance_date"):
+        raw = str(row.get(field, "")).strip()
+        if raw:
+            try:
+                return pd.Timestamp(raw)
+            except (ValueError, TypeError):
+                continue
+    return None
 
 
 def empty_decisions() -> pd.DataFrame:
@@ -153,6 +176,16 @@ def validate_decisions(
                 pd.Timestamp(date)
             except (ValueError, TypeError):
                 errors.append(f"{label}: '{date}' is not a valid date.")
+
+        executed = str(row.get("executed_on", "")).strip()
+        if executed:
+            try:
+                if date and pd.Timestamp(executed) < pd.Timestamp(date):
+                    errors.append(
+                        f"{label}: executed_on ({executed}) is before the signal date ({date})."
+                    )
+            except (ValueError, TypeError):
+                errors.append(f"{label}: executed_on '{executed}' is not a valid date.")
 
         ticker = str(row.get("ticker", "")).strip()
         if not ticker:
@@ -273,9 +306,8 @@ def decision_attribution(
 
     rows = []
     for _, row in decisions.iterrows():
-        try:
-            start = pd.Timestamp(str(row.get("rebalance_date", "")).strip())
-        except (ValueError, TypeError):
+        start = measurement_start(row)
+        if start is None:
             continue
 
         closed = str(row.get("closed_on", "")).strip()
@@ -428,10 +460,12 @@ def book_divergence(
         return pd.DataFrame(columns=cols)
 
     if rebalance_date is None:
-        dates = pd.to_datetime(decisions["rebalance_date"], errors="coerce").dropna()
-        if dates.empty:
+        # Earliest execution date, not signal date — the book only diverges
+        # from the model once the trades are actually done.
+        starts = [s for s in (measurement_start(r) for _, r in decisions.iterrows()) if s]
+        if not starts:
             return pd.DataFrame(columns=cols)
-        rebalance_date = dates.min()
+        rebalance_date = min(starts)
     start = pd.Timestamp(rebalance_date)
     end = pd.Timestamp(as_of) if as_of is not None else (
         prices.index[-1] if len(prices) else None

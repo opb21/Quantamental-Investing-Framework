@@ -2217,7 +2217,13 @@ def _render_decisions(db_path: str) -> None:
         key="dec_editor",
         column_config={
             "rebalance_date": st.column_config.TextColumn(
-                "Rebalance", default=str(current_rebalance.date()), width="small"),
+                "Signal date", default=str(current_rebalance.date()), width="small",
+                help="The model's rebalance date — pins which portfolio you diverged from."),
+            "executed_on": st.column_config.TextColumn(
+                "Executed", width="small",
+                help="When you actually traded. Blank uses the signal date. Returns are "
+                     "measured from here, so a late trade is not credited with the "
+                     "price action before it."),
             "run_id": st.column_config.TextColumn("Run", default=run_id, width="small"),
             "group_id": st.column_config.TextColumn(
                 "Group", default=f"{current_rebalance.date()}-rebalance", width="small",

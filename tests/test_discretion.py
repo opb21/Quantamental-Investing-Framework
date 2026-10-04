@@ -5,7 +5,7 @@ import pytest
 from src.analytics.discretion import (
     DECISION_COLUMNS, REASON_CODES, SIDES, empty_decisions, load_decisions,
     save_decisions, validate_decisions, decision_attribution, group_summary,
-    book_divergence, attribution_by_reason,
+    book_divergence, attribution_by_reason, measurement_start,
 )
 
 
@@ -318,6 +318,73 @@ def test_rebalance_on_a_non_trading_day_still_prices():
 def test_empty_ledger_gives_empty_attribution():
     assert decision_attribution(empty_decisions(), _prices()).empty
     assert group_summary(pd.DataFrame()).empty
+
+
+# ── execution date vs signal date ──────────────────────────────────────────
+
+def test_measurement_start_prefers_executed_on():
+    row = {"rebalance_date": "2026-08-31", "executed_on": "2026-09-29"}
+    assert measurement_start(row) == pd.Timestamp("2026-09-29")
+
+
+def test_measurement_start_falls_back_to_rebalance_date():
+    assert measurement_start({"rebalance_date": "2026-08-31", "executed_on": ""}) == pd.Timestamp("2026-08-31")
+
+
+def test_measurement_start_none_when_both_missing():
+    assert measurement_start({"rebalance_date": "", "executed_on": ""}) is None
+
+
+def test_attribution_measures_from_execution_not_signal():
+    """
+    A trade done a month after the signal must not be credited with the
+    month of price action it did not participate in.
+    """
+    prices = _prices()
+    signal = prices.index[0]
+    executed = prices.index[40]
+
+    at_signal = _pair().copy()
+    at_signal["rebalance_date"] = str(signal.date())
+
+    at_exec = at_signal.copy()
+    at_exec["executed_on"] = str(executed.date())
+
+    full = group_summary(decision_attribution(at_signal, prices)).iloc[0]["net_contribution"]
+    late = group_summary(decision_attribution(at_exec, prices)).iloc[0]["net_contribution"]
+
+    assert late < full, "a later start must capture less of the move"
+    assert decision_attribution(at_exec, prices)["days_held"].iloc[0] < \
+        decision_attribution(at_signal, prices)["days_held"].iloc[0]
+
+
+def test_book_divergence_uses_execution_date():
+    prices = _prices()
+    model = _model_weights(["A.L", "B.L"], 0.5)
+    rows = pd.DataFrame([
+        _row(side="include", ticker="D.L", executed_on=str(prices.index[40].date())),
+        _row(side="exclude", ticker="B.L", executed_on=str(prices.index[40].date())),
+    ])
+    rows["rebalance_date"] = str(prices.index[0].date())
+    late = book_divergence(model, rows, prices)["contribution"].sum()
+
+    rows_early = rows.copy()
+    rows_early["executed_on"] = ""
+    early = book_divergence(model, rows_early, prices)["contribution"].sum()
+
+    assert abs(late) < abs(early), "measuring from execution should capture less"
+
+
+def test_executed_before_signal_is_an_error():
+    errs = validate_decisions(pd.DataFrame([
+        _row(rebalance_date="2026-09-29", executed_on="2026-08-31")
+    ]))
+    assert any("before the signal date" in e for e in errs)
+
+
+def test_executed_on_bad_date_is_an_error():
+    errs = validate_decisions(pd.DataFrame([_row(executed_on="whenever")]))
+    assert any("not a valid date" in e for e in errs)
 
 
 # ── book divergence (exact, handles position-count changes) ────────────────
