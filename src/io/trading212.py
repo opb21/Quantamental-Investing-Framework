@@ -197,6 +197,22 @@ def parse_t212_transactions(
     return result
 
 
+def positions_on(transactions: pd.DataFrame, as_of) -> pd.Series:
+    """
+    Net shares held per ticker at the end of `as_of`, from a
+    ``parse_t212_transactions`` log.
+
+    Every trade dated on or before `as_of` counts, so trades on that day
+    (e.g. a rebalance) are included. Dividend reinvestments are ordinary buys
+    in the log and are counted like any other. Closed positions (net shares
+    within rounding of zero) are dropped.
+    """
+    as_of = pd.Timestamp(as_of).normalize()
+    upto = transactions[transactions["date"] <= as_of]
+    net = upto.groupby("ticker")["shares"].sum()
+    return net[net > 1e-6].sort_index().rename("shares")
+
+
 def fetch_prices_since(tickers: list[str], start_date: str) -> pd.DataFrame:
     """
     Download daily closing prices from start_date to today for the given tickers.
