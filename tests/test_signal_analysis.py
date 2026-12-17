@@ -35,8 +35,10 @@ def test_ic_perfect_signal():
     """When scores equal forward returns, IC should be 1.0 at every date."""
     _, returns = _monthly()
     forward = returns.shift(-1)
-    # Scores = forward returns (perfect predictor)
-    ic = information_coefficient(forward.shift(1), returns)
+    # Scores at t = the return realised over t -> t+1 (perfect predictor).
+    # information_coefficient pairs scores[t] with returns[t+1] itself, so the
+    # forward returns are passed as-is, not shifted back.
+    ic = information_coefficient(forward, returns)
     # Drop the first few NaN-heavy dates; stable dates should be near 1.0
     stable = ic.dropna().iloc[2:]
     assert (stable > 0.99).all(), f"Expected near-perfect IC, got min={stable.min():.3f}"
@@ -44,7 +46,10 @@ def test_ic_perfect_signal():
 
 def test_ic_uncorrelated_signal():
     """A random signal uncorrelated with returns should produce mean IC near zero."""
-    _, returns = _monthly(n=120)
+    # 30 names, not 5: with 5 the per-date rank correlation is so noisy that
+    # a noise signal's mean IC has a standard deviation of ~0.046, and about
+    # 3% of seeds breach the 0.10 bound. With 30 it is ~0.017 (bound ~6 sd).
+    _, returns = _monthly(n=120, tickers=tuple(f"T{i:02d}" for i in range(30)))
     rng = np.random.default_rng(0)
     scores = pd.DataFrame(
         rng.standard_normal(returns.shape),

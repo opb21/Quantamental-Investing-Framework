@@ -104,9 +104,9 @@ def test_walk_forward_returns_structure(tmp_path):
     wf_cfg_path = _write_mock_config(tmp_path, str(base_path), top_n=2)
 
     with (
-        patch("src.experiments.walk_forward.load_prices_for_config", return_value=(prices, prices_daily, None, None)),
-        patch("src.experiments.walk_forward.resolve_config_paths"),
-        patch("src.experiments.walk_forward.run_pipeline", side_effect=mock_run_pipeline),
+        patch("src.main.load_prices_for_config", return_value=(prices, prices_daily, None, None)),
+        patch("src.main.resolve_config_paths"),
+        patch("src.main.run_pipeline", side_effect=mock_run_pipeline),
     ):
         from src.experiments.walk_forward import run_walk_forward
         result = run_walk_forward(wf_cfg_path)
@@ -142,9 +142,9 @@ def test_walk_forward_top_n_respected(tmp_path):
     wf_cfg_path = _write_mock_config(tmp_path, str(base_path), top_n=2)
 
     with (
-        patch("src.experiments.walk_forward.load_prices_for_config", return_value=(prices, prices_daily, None, None)),
-        patch("src.experiments.walk_forward.resolve_config_paths"),
-        patch("src.experiments.walk_forward.run_pipeline", side_effect=mock_run_pipeline),
+        patch("src.main.load_prices_for_config", return_value=(prices, prices_daily, None, None)),
+        patch("src.main.resolve_config_paths"),
+        patch("src.main.run_pipeline", side_effect=mock_run_pipeline),
     ):
         from importlib import reload
         import src.experiments.walk_forward as wf_mod
@@ -182,9 +182,9 @@ def test_walk_forward_oos_dates_correct(tmp_path):
     wf_cfg_path = _write_mock_config(tmp_path, str(base_path), is_end=is_end, top_n=1)
 
     with (
-        patch("src.experiments.walk_forward.load_prices_for_config", return_value=(prices, prices_daily, None, None)),
-        patch("src.experiments.walk_forward.resolve_config_paths"),
-        patch("src.experiments.walk_forward.run_pipeline", side_effect=mock_run_pipeline),
+        patch("src.main.load_prices_for_config", return_value=(prices, prices_daily, None, None)),
+        patch("src.main.resolve_config_paths"),
+        patch("src.main.run_pipeline", side_effect=mock_run_pipeline),
     ):
         import importlib, src.experiments.walk_forward as wf_mod
         importlib.reload(wf_mod)
