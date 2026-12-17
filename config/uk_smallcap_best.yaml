@@ -55,6 +55,6 @@ signal:
 start_date: '2015-01-01'
 strategy_name: no_vol_adj
 universe:
-  file: data/universe_uk_smallcap_2026-03.csv
+  file: data/universe_uk_smallcap_2026-12.csv
   ticker_column: ticker
   ticker_suffix: .L
