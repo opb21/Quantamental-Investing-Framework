@@ -1,0 +1,190 @@
+ticker,sector,sector_gics
+IMI,Industrials,Industrials
+HSX,Financial Services,Financials
+WEIR,Industrials,Industrials
+STJ,Financial Services,Financials
+CRDA,Basic Materials,Materials
+DCC,Energy,Energy
+CTEC,Healthcare,Health Care
+GAW,Consumer Cyclical,Consumer Discretionary
+BBY,Industrials,Industrials
+WTB,Consumer Cyclical,Consumer Discretionary
+BGEO,Financial Services,Financials
+BLND,Real Estate,Real Estate
+ICG,Financial Services,Financials
+WPP,Communication Services,Communication
+AUTO,Communication Services,Communication
+HWDN,Consumer Cyclical,Industrials
+LMP,Real Estate,Real Estate
+ABDN,Financial Services,Financials
+ROR,Industrials,Industrials
+RMV,Communication Services,Communication
+BRBY,Consumer Cyclical,Consumer Discretionary
+PSN,Consumer Cyclical,Consumer Discretionary
+BBOX,Real Estate,Real Estate
+BTRW,Consumer Cyclical,Consumer Discretionary
+RS1,Industrials,Industrials
+BME,Consumer Defensive,Consumer Discretionary
+ZEG,Communication Services,Communication
+MNDI,Basic Materials,Materials
+MTLN,Utilities,Industrials
+JMAT,Basic Materials,Materials
+EMG,Financial Services,Financials
+ROSE,Financial Services,Industrials
+INVP,Financial Services,Financials
+IGG,Financial Services,Financials
+ENT,Consumer Cyclical,Consumer Discretionary
+BAB,Industrials,Industrials
+DRX,Utilities,Utilities
+SRP,Industrials,Industrials
+CWK,Consumer Defensive,Consumer Staples
+CCC,Technology,Information Technology
+BKG,Consumer Cyclical,Consumer Discretionary
+SCT,Technology,Information Technology
+MTO,Industrials,Industrials
+PLUS,Financial Services,Financials
+QLT,Financial Services,Financials
+HILS,Industrials,Materials
+PNN,Utilities,Utilities
+TW.,Consumer Cyclical,Consumer Discretionary
+PHP,Real Estate,Real Estate
+QQ.,Industrials,Industrials
+TBCG,Financial Services,Financials
+GRG,Consumer Cyclical,Consumer Discretionary
+TCAP,Financial Services,Financials
+HIK,Healthcare,Health Care
+BWY,Consumer Cyclical,Consumer Discretionary
+ITV,Communication Services,Communication
+PAF,Basic Materials,Materials
+SHC,Real Estate,Real Estate
+HTWS,Communication Services,Communication
+HBR,Energy,Energy
+EZJ,Industrials,Industrials
+GBP,Unknown,Cash and/or Derivatives
+UTG,Real Estate,Real Estate
+DLN,Real Estate,Real Estate
+TATE,Consumer Defensive,Consumer Staples
+INCH,Consumer Cyclical,Consumer Discretionary
+MGNS,Industrials,Industrials
+HMSO,Real Estate,Real Estate
+KLR,Industrials,Industrials
+AJB,Financial Services,Financials
+GNC,Consumer Defensive,Consumer Staples
+OCDO,Consumer Defensive,Consumer Staples
+JD.,Consumer Cyclical,Consumer Discretionary
+BYG,Real Estate,Real Estate
+RSW,Technology,Information Technology
+GFTU,Industrials,Industrials
+OSB,Financial Services,Financials
+CHG,Industrials,Industrials
+BOY,Industrials,Industrials
+IWG,Real Estate,Real Estate
+WOSG,Consumer Cyclical,Consumer Discretionary
+BPT,Financial Services,Financials
+LRE,Financial Services,Financials
+SRE,Real Estate,Real Estate
+SVS,Real Estate,Real Estate
+CAN,Communication Services,Communication
+CURY,Consumer Cyclical,Consumer Discretionary
+GNS,Healthcare,Health Care
+COA,Consumer Cyclical,Consumer Discretionary
+CKN,Industrials,Industrials
+GPE,Real Estate,Real Estate
+OXIG,Technology,Information Technology
+KIE,Industrials,Industrials
+HOC,Basic Materials,Materials
+JET2,Consumer Cyclical,Industrials
+CGEO,Financial Services,Financials
+PAG,Financial Services,Financials
+SMDS,Consumer Cyclical,Materials
+SRC,Basic Materials,Materials
+FAN,Industrials,Industrials
+PFD,Consumer Defensive,Consumer Staples
+FGP,Industrials,Industrials
+SSPG,Consumer Cyclical,Consumer Discretionary
+PETS,Consumer Cyclical,Consumer Discretionary
+SAFE,Real Estate,Real Estate
+HAS,Industrials,Industrials
+SUPR,Real Estate,Real Estate
+GRI,Real Estate,Real Estate
+TPK,Industrials,Industrials
+IHP,Financial Services,Financials
+FOUR,Communication Services,Communication
+ELM,Basic Materials,Materials
+DNLM,Consumer Cyclical,Consumer Discretionary
+RAT,Financial Services,Financials
+MONY,Communication Services,Communication
+ZIG,Industrials,Industrials
+FRAS,Consumer Cyclical,Consumer Discretionary
+ONT,Healthcare,Health Care
+ATYM,Basic Materials,Materials
+ENOG,Energy,Energy
+BYIT,Technology,Information Technology
+CVSG,Healthcare,Health Care
+TRST,Technology,Communication
+GAMA,Communication Services,Communication
+GROW,Financial Services,Financials
+KNOS,Technology,Information Technology
+BCG,Communication Services,Communication
+VSVS,Basic Materials,Industrials
+DOM,Consumer Cyclical,Consumer Discretionary
+SAGA,Consumer Cyclical,Consumer Discretionary
+BREE,Basic Materials,Materials
+FEVR,Consumer Defensive,Consumer Staples
+VCT,Basic Materials,Materials
+JUP,Financial Services,Financials
+PTEC,Consumer Cyclical,Consumer Discretionary
+MAB,Consumer Cyclical,Consumer Discretionary
+CSN,Financial Services,Financials
+MGAM,Industrials,Industrials
+RNWH,Industrials,Industrials
+DSCV,Technology,Industrials
+ASHM,Financial Services,Financials
+THRL,Real Estate,Real Estate
+PAGE,Industrials,Industrials
+JDW,Consumer Cyclical,Consumer Discretionary
+AVON,Industrials,Industrials
+RKH,Energy,Energy
+IPO,Financial Services,Financials
+MPE,Consumer Defensive,Consumer Staples
+VLX,Industrials,Industrials
+XPS,Consumer Cyclical,Financials
+TRN,Consumer Cyclical,Consumer Discretionary
+GEN,Industrials,Industrials
+MOON,Consumer Cyclical,Consumer Discretionary
+BAG,Consumer Defensive,Consumer Staples
+POLR,Financial Services,Financials
+AMS,Healthcare,Health Care
+HFG,Consumer Defensive,Consumer Staples
+CRE,Financial Services,Financials
+TEP,Utilities,Utilities
+SER,Energy,Energy
+SMWH,Consumer Cyclical,Consumer Discretionary
+CMCX,Financial Services,Financials
+MTRO,Financial Services,Financials
+HTG,Energy,Energy
+CBG,Financial Services,Financials
+RHIM,Industrials,Materials
+GDWN,Industrials,Industrials
+APN,Consumer Defensive,Consumer Staples
+JSG,Industrials,Industrials
+N91,Financial Services,Financials
+BOWL,Consumer Cyclical,Consumer Discretionary
+CHRT,Industrials,Industrials
+CWR,Industrials,Industrials
+EWG,Technology,Financials
+RPI,Technology,Information Technology
+SHAW,Financial Services,Financials
+OXB,Healthcare,Health Care
+PPH,Consumer Cyclical,Consumer Discretionary
+FSG,Financial Services,Financials
+ITM,Industrials,Industrials
+DOCS,Consumer Cyclical,Consumer Discretionary
+AEP,Consumer Defensive,Consumer Staples
+THG,Consumer Cyclical,Consumer Discretionary
+ALFA,Technology,Information Technology
+WKP,Real Estate,Real Estate
+AO.,Consumer Cyclical,Consumer Discretionary
+YNGA,Consumer Cyclical,Consumer Discretionary
+VTY,Consumer Cyclical,Consumer Discretionary
+PRSR,Unknown,Real Estate
